@@ -13,7 +13,7 @@
 | Last updated | 2026-11-23 |
 | Other repos | `../crm-document-transferrer/Progress.md` and `../cdszone2/Progress.md` (same branch name) |
 
-Tests: 23 pass in this repo. They use made-up data and fakes only: nothing ever calls SSICRM or Zone 2, and the tests never read the real `config.ini`. At the very end the tests are removed from the branch and kept on a local branch (see "Not done").
+Tests: all 23 passed when they were removed. They used made-up data and fakes only: nothing ever called SSICRM or Zone 2, and the tests never read the real `config.ini`. The tests added for this work were removed in the last commit of this branch (see "Not done").
 
 Commit hashes are filled in by a `docs: update Progress.md` commit at each checkpoint, because a commit cannot contain its own hash. Hashes are as of checkpoint 3.
 
@@ -74,4 +74,4 @@ Nothing in the tests can prove these; check them on real documents.
 
 - Nothing for Part C in this repo. In the transferrer, the back-test tool (C1) is built but has not been run on real data.
 - The organizer still puts a document back in the queue on any non-200 answer from Zone 2, with no limit (one document was processed 202 times). You asked me not to change that here; cdszone2's Part B adds the "after 3 failures, stop" rule on its side.
-- The tests are still in the repo. At the end of the work they are removed from `fix/doc-bot-review-tasks` and kept on a local branch `fix/doc-bot-review-tasks-tests` (not pushed).
+- The tests added for this work (`tests/conftest.py`, `tests/fakes.py`, `tests/test_config_isolation.py`, `tests/test_save_description.py`) and `requirements-dev.txt` were removed from `fix/doc-bot-review-tasks` in its last commit, "chore: remove the tests added for the doc bot fixes". The full copy, tests included, is on the local branch `fix/doc-bot-review-tasks-tests` (not pushed), which ends at `1256e0b`. To run the tests: `git checkout fix/doc-bot-review-tasks-tests`, `pip install -r requirements-dev.txt`, then `python -m pytest`.
