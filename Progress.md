@@ -1,0 +1,68 @@
+# Progress: document bot fixes (crm-document-organizer)
+
+**Goal.** The document bot opens about 1,370 "Review Uploaded Document" (RUD) tasks a month, all with blank Details, and 41% of documents end as Unknown. This work makes every task useful, fixes the bugs that stop the bot from writing anything, closes the open Zone 2 endpoint, stops errors from being saved as Unknown, and lets the bot update Bank Statement balances itself behind an on/off switch that defaults to off. It touches three repos; this file covers the organizer, which sends each document to Zone 2 and saves the answer back to SSICRM.
+
+| | |
+|---|---|
+| Branch | `fix/doc-bot-review-tasks` (never pushed or merged by the assistant) |
+| Base commit | `86ca993` (`origin/develop`, "Update README.md") |
+| Part A (fixes in the transferrer and organizer) | **Done** (the organizer's only item is C11) |
+| Part B (cdszone2) | **Not started** |
+| Part C (Bank Statements, in the transferrer) | **Not started** |
+| Your follow-up message | **Done** for this repo (only this file applies here) |
+| Last updated | 2026-11-23 |
+| Other repos | `../crm-document-transferrer/Progress.md` and `../cdszone2/Progress.md` (same branch name) |
+
+Tests: 14 pass in this repo. They use made-up data and fakes only: nothing ever calls SSICRM or Zone 2, and the tests never read the real `config.ini`. At the very end the tests are removed from the branch and kept on a local branch (see "Not done").
+
+Commit hashes marked "this commit" or "filled in at the next checkpoint" are added in a `docs: update Progress.md` commit at each checkpoint, because a commit cannot contain its own hash.
+
+---
+
+## C11: Save the Zone 2 summary on the document in SSICRM
+
+- **Status:** done
+- **Problem:** Zone 2 already returns a `description` (a short summary of the document, 376 characters at most in the last 30 days). The organizer threw it away when it tidied up Zone 2's answer (`normalize_payload`), and always saved the document with an empty description.
+- **Change:** `normalize_payload` (`cdszone_services.py`) keeps `description`; `process_document` (`crm_organizer_scheduler.py`) passes it on; `save_changes` (`crm_service.py`) takes a `description` (default empty) and sends it. A missing or null description still saves an empty one, exactly as before. Login, search, pending and retry logic are untouched. Also added `requirements-dev.txt` (pytest, plus a line that includes the normal requirements) and a `tests/` folder whose `conftest.py` points the config loader at an empty temporary file before anything is imported, so tests can never load the real `config.ini` (a test proves it). A fake CRM and a fake Zone 2 never open a connection.
+- **Staff will see:** The document in SSICRM now has the Zone 2 summary as its description. Until cdszone2's Part B is deployed that summary can contain a full account number and the last four digits of an SSN, so deploy cdszone2 first.
+- **Switch:** none, always on.
+- **Tests:** 14. The summary reaches the save request end to end (fails on the old code); a missing or null summary still saves an empty one; the other fields are unchanged; a failed Zone 2 call still puts the document back to status 0 and a good one does not; the config isolation. (9 fail on the old code.)
+- **Commit:** `9dbf2fc` fix: carry the Zone 2 summary into the saved document description (C11)
+
+## Docs: this file
+
+- **Status:** done
+- **Problem:** You needed a plain-English record of everything done, to read before deploying.
+- **Change:** This file, kept up to date with each work item; hashes are filled in at each checkpoint.
+- **Staff will see:** nothing.
+- **Switch:** none.
+- **Tests:** none (documentation only).
+- **Commit:** this commit, "docs: add Progress.md for the doc bot fixes" (hash filled in at the next checkpoint)
+
+---
+
+## Changes to my brief
+
+- `save_changes` takes `description` as an optional last argument that defaults to empty, so any other caller behaves as before. A null description is saved as empty text.
+- `requirements-dev.txt` starts with `-r requirements.txt` so one install gives you everything; `requirements.txt` itself was not changed.
+- The test setup also removes the organizer's own environment settings (URLs and logins) so no test can point at a real service.
+
+## Confirm in shadow
+
+Nothing in the tests can prove these; check them on real documents.
+
+- That SSICRM accepts a non-empty `description` when the document is saved, keeps it, and shows it to staff (the old code always sent an empty one).
+- Whether SSICRM limits the length of the description (Zone 2's summaries have been 376 characters at most over the last 30 days).
+
+## Before deploying
+
+- **Secrets and access.** Nothing new for the organizer. If cdszone2 later runs with `API_AUTH_MODE=enforce`, the organizer's `[cdszone2]` username and password must match cdszone2's `[api_auth]` values (Part B).
+- **Password to rotate.** The MongoDB password that was in the transferrer's docs (see the transferrer's `Progress.md`). It was not found in this repo.
+- **Deploy order.** (1) cdszone2, (2) the organizer, (3) the transferrer. cdszone2 first because it removes full account numbers and SSN digits from the summary this repo now saves into SSICRM.
+- **Switch values to start with.** None in this repo.
+
+## Not done
+
+- Part B (cdszone2) and Part C (Bank Statements, in the transferrer) are not started.
+- The organizer still puts a document back in the queue on any non-200 answer from Zone 2, with no limit (one document was processed 202 times). You asked me not to change that here; cdszone2's Part B adds the "after 3 failures, stop" rule on its side.
+- The tests are still in the repo. At the end of the work they are removed from `fix/doc-bot-review-tasks` and kept on a local branch `fix/doc-bot-review-tasks-tests` (not pushed).
