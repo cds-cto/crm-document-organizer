@@ -48,11 +48,18 @@ Commit hashes are filled in by a `docs: update Progress.md` commit at each check
 - The test setup also removes the organizer's own environment settings (URLs and logins) so no test can point at a real service.
 - The 500-character cut was not in the original brief; it comes from the CRM facts you sent (SSICRM refuses a longer description). The title also has a limit (200 characters). I did not change titles because you only asked about the description; Zone 2 titles have not been seen near that length.
 
+## Confirmed in the CRM code
+
+You read the CRM backend (`ssicrm.api`, master `134e9499`) and sent me these facts. I did not open the backend myself. They are no longer assumptions. The ones about tasks and liabilities are in the transferrer's `Progress.md`; these are the ones that apply here.
+
+- **Saving a document** (`UnMappedDocumentUpdateModel`): the description is at most 500 characters and the title at most 200. The organizer cuts a longer description (C11); it does not cut titles.
+- **Transferring a document** copies its description onto the filed document, so the Zone 2 summary this repo saves is what ends up on the filed document.
+
 ## Confirm in shadow
 
 Nothing in the tests can prove these; check them on real documents.
 
-- That SSICRM accepts a non-empty `description` when the document is saved, keeps it, and shows it to staff (the old code always sent an empty one).
+- That staff can see the saved description. The CRM code accepts it (up to 500 characters) and copies it onto the filed document when the document is transferred, so look at a few real filed documents to see that the summary shows where staff expect it.
 - With cdszone2's Part B, a document that fails three times comes back as a normal answer: status 3, an empty category and the title "Processing failed 3 times - map manually". That SSICRM accepts that save, and shows it as an Unknown document to map by hand.
 - That a 503 from Zone 2 still puts the document back in the queue (it is a non-200 answer, which the organizer already handles).
 
