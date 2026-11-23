@@ -13,7 +13,7 @@
 | Last updated | 2026-11-23 |
 | Other repos | `../crm-document-transferrer/Progress.md` and `../cdszone2/Progress.md` (same branch name) |
 
-Tests: 14 pass in this repo. They use made-up data and fakes only: nothing ever calls SSICRM or Zone 2, and the tests never read the real `config.ini`. At the very end the tests are removed from the branch and kept on a local branch (see "Not done").
+Tests: 23 pass in this repo. They use made-up data and fakes only: nothing ever calls SSICRM or Zone 2, and the tests never read the real `config.ini`. At the very end the tests are removed from the branch and kept on a local branch (see "Not done").
 
 Commit hashes are filled in by a `docs: update Progress.md` commit at each checkpoint, because a commit cannot contain its own hash. Hashes are as of checkpoint 2.
 
@@ -23,11 +23,11 @@ Commit hashes are filled in by a `docs: update Progress.md` commit at each check
 
 - **Status:** done
 - **Problem:** Zone 2 already returns a `description` (a short summary of the document, 376 characters at most in the last 30 days). The organizer threw it away when it tidied up Zone 2's answer (`normalize_payload`), and always saved the document with an empty description.
-- **Change:** `normalize_payload` (`cdszone_services.py`) keeps `description`; `process_document` (`crm_organizer_scheduler.py`) passes it on; `save_changes` (`crm_service.py`) takes a `description` (default empty) and sends it. A missing or null description still saves an empty one, exactly as before. Login, search, pending and retry logic are untouched. Also added `requirements-dev.txt` (pytest, plus a line that includes the normal requirements) and a `tests/` folder whose `conftest.py` points the config loader at an empty temporary file before anything is imported, so tests can never load the real `config.ini` (a test proves it). A fake CRM and a fake Zone 2 never open a connection.
+- **Change:** `normalize_payload` (`cdszone_services.py`) keeps `description`; `process_document` (`crm_organizer_scheduler.py`) passes it on; `save_changes` (`crm_service.py`) takes a `description` (default empty) and sends it. A missing or null description still saves an empty one, exactly as before. A description over 500 characters is cut before it is sent: the first 497 characters (a space left at the cut is dropped), then `...`, so the saved text is never longer than 500. SSICRM refuses a longer one (the limit is in the CRM code, `UnMappedDocumentUpdateModel`: description at most 500). The cut is in `save_changes`, so every caller is covered. Login, search, pending and retry logic are untouched. Also added `requirements-dev.txt` (pytest, plus a line that includes the normal requirements) and a `tests/` folder whose `conftest.py` points the config loader at an empty temporary file before anything is imported, so tests can never load the real `config.ini` (a test proves it). A fake CRM and a fake Zone 2 never open a connection.
 - **Staff will see:** The document in SSICRM now has the Zone 2 summary as its description. Until cdszone2's Part B is deployed that summary can contain a full account number and the last four digits of an SSN, so deploy cdszone2 first.
 - **Switch:** none, always on.
-- **Tests:** 14. The summary reaches the save request end to end (fails on the old code); a missing or null summary still saves an empty one; the other fields are unchanged; a failed Zone 2 call still puts the document back to status 0 and a good one does not; the config isolation. (9 fail on the old code.)
-- **Commit:** `9dbf2fc` fix: carry the Zone 2 summary into the saved document description (C11)
+- **Tests:** 23 (14 from the first commit, 9 for the length limit: exactly 500 is kept, 501, 800 and 5,000 characters are cut, the cut with and without a space at the end, characters not bytes, only the description changes, and a long summary end to end). The summary reaches the save request end to end (fails on the old code); a missing or null summary still saves an empty one; the other fields are unchanged; a failed Zone 2 call still puts the document back to status 0 and a good one does not; the config isolation. (9 fail on the old code.)
+- **Commits:** `9dbf2fc` fix: carry the Zone 2 summary into the saved document description (C11); the 500-character cut is a second commit, "fix: keep the saved description within the CRM's 500-character limit (C11)" (hash filled in at the next checkpoint)
 
 ## Docs: this file
 
@@ -46,13 +46,13 @@ Commit hashes are filled in by a `docs: update Progress.md` commit at each check
 - `save_changes` takes `description` as an optional last argument that defaults to empty, so any other caller behaves as before. A null description is saved as empty text.
 - `requirements-dev.txt` starts with `-r requirements.txt` so one install gives you everything; `requirements.txt` itself was not changed.
 - The test setup also removes the organizer's own environment settings (URLs and logins) so no test can point at a real service.
+- The 500-character cut was not in the original brief; it comes from the CRM facts you sent (SSICRM refuses a longer description). The title also has a limit (200 characters). I did not change titles because you only asked about the description; Zone 2 titles have not been seen near that length.
 
 ## Confirm in shadow
 
 Nothing in the tests can prove these; check them on real documents.
 
 - That SSICRM accepts a non-empty `description` when the document is saved, keeps it, and shows it to staff (the old code always sent an empty one).
-- Whether SSICRM limits the length of the description (Zone 2's summaries have been 376 characters at most over the last 30 days).
 - With cdszone2's Part B, a document that fails three times comes back as a normal answer: status 3, an empty category and the title "Processing failed 3 times - map manually". That SSICRM accepts that save, and shows it as an Unknown document to map by hand.
 - That a 503 from Zone 2 still puts the document back in the queue (it is a non-200 answer, which the organizer already handles).
 

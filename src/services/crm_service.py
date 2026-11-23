@@ -7,6 +7,9 @@ from services.config_loader_services import config_loader
 DEFAULT_SSICRM_URL = "https://ssiapi.com/api"
 SSICRM_MAIN_URL = config_loader.get("ssicrm", "base_url", env="SSICRM_MAIN_URL", default=DEFAULT_SSICRM_URL)
 
+# SSICRM refuses a document whose description is longer than this many characters
+MAX_DESCRIPTION_LENGTH = 500
+
 class SSICRMService:
     """
     Encapsulates all interactions with SSICRM.
@@ -73,7 +76,8 @@ class SSICRMService:
         """
         Updates unmapped document fields in SSICRM.
         'category' should be the UUID returned by CDS (category_uuid) if SSICRM expects UUID.
-        'description' is the CDS summary of the document ("" when there is none).
+        'description' is the CDS summary of the document ("" when there is none). One over SSICRM's
+        500-character limit is cut and ends with "...", so the save is not refused.
         """
         self._require_auth()
         headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
@@ -84,7 +88,7 @@ class SSICRMService:
             "liabilityId": liability_id,
             "title": title,
             "category": category,
-            "description": description or "",
+            "description": self._fit_description(description),
             "status": status,
         }
         res = self.r.put(url, json=data, headers=headers, timeout=60)
@@ -92,6 +96,14 @@ class SSICRMService:
             print(f"Failed to save changes for document {document_id}. Status code: {res.status_code}")
             return None
         return res.json()
+
+    @staticmethod
+    def _fit_description(description: Optional[str]) -> str:
+        """Return the description as it is, or cut to MAX_DESCRIPTION_LENGTH characters ending with "..."."""
+        text = description or ""
+        if len(text) <= MAX_DESCRIPTION_LENGTH:
+            return text
+        return text[: MAX_DESCRIPTION_LENGTH - 3].rstrip() + "..."
 
     def set_pending(
         self,

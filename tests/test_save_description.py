@@ -88,6 +88,82 @@ def test_save_changes_without_a_description_argument_behaves_as_before():
     }
 
 
+# ------------------ the 500-character limit ------------------
+def test_save_changes_keeps_a_description_of_exactly_500_characters():
+    crm = FakeCRM()
+    description = "a" * 500
+
+    crm.save_changes("doc-1", "PROF-1", "LIAB-1", "A title", "cat", 2, description=description)
+
+    assert _save_body(crm)["description"] == description
+
+
+@pytest.mark.parametrize("length", [501, 800, 5000])
+def test_save_changes_cuts_a_longer_description_to_500_characters_ending_with_dots(length):
+    crm = FakeCRM()
+    description = ("Invented summary sentence. " * 200)[:length]
+
+    crm.save_changes("doc-1", "PROF-1", "LIAB-1", "A title", "cat", 2, description=description)
+
+    saved = _save_body(crm)["description"]
+    assert len(saved) <= 500
+    assert saved.endswith("...")
+    assert saved[:-3] == description[: len(saved) - 3]
+
+
+def test_save_changes_cuts_to_exactly_500_when_the_cut_does_not_end_in_a_space():
+    crm = FakeCRM()
+
+    crm.save_changes("doc-1", "PROF-1", "LIAB-1", "A title", "cat", 2, description="b" * 900)
+
+    assert _save_body(crm)["description"] == "b" * 497 + "..."
+
+
+def test_save_changes_drops_a_space_left_at_the_cut_before_the_dots():
+    crm = FakeCRM()
+    description = "a" * 496 + " " + "b" * 50
+
+    crm.save_changes("doc-1", "PROF-1", "LIAB-1", "A title", "cat", 2, description=description)
+
+    assert _save_body(crm)["description"] == "a" * 496 + "..."
+
+
+def test_save_changes_counts_characters_not_bytes():
+    crm = FakeCRM()
+
+    crm.save_changes("doc-1", "PROF-1", "LIAB-1", "A title", "cat", 2, description="é" * 600)
+
+    assert _save_body(crm)["description"] == "é" * 497 + "..."
+
+
+def test_save_changes_only_changes_the_description_when_it_cuts():
+    crm = FakeCRM()
+
+    crm.save_changes("doc-1", "PROF-1", "LIAB-1", "A title", "cat", 2, description="x" * 900)
+
+    body = _save_body(crm)
+    assert {key: value for key, value in body.items() if key != "description"} == {
+        "documentId": "doc-1",
+        "profileId": "PROF-1",
+        "liabilityId": "LIAB-1",
+        "title": "A title",
+        "category": "cat",
+        "status": 2,
+    }
+
+
+def test_process_document_saves_a_long_summary_within_the_limit():
+    crm = FakeCRM()
+    long_summary = "Invented long summary. " * 60
+
+    result = DocumentProcessingFlow(crm, FakeCDS(200, {**CDS_PAYLOAD, "description": long_summary})).process_document("doc-1")
+
+    assert result["saved"] is True
+    saved = _save_body(crm)["description"]
+    assert len(saved) <= 500 and saved.endswith("...")
+    assert saved.startswith("Invented long summary. Invented long summary.")
+
+
 # ------------------ process_document ------------------
 def test_process_document_save_request_carries_the_summary():
     crm = FakeCRM()
