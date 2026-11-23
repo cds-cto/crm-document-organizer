@@ -7,7 +7,7 @@
 | Branch | `fix/doc-bot-review-tasks` (never pushed or merged by the assistant) |
 | Base commit | `86ca993` (`origin/develop`, "Update README.md") |
 | Part A (fixes in the transferrer and organizer) | **Done** (the organizer's only item is C11) |
-| Part B (cdszone2) | **Not started** |
+| Part B (cdszone2) | **Done** (see `../cdszone2/Progress.md`) |
 | Part C (Bank Statements, in the transferrer) | **Not started** |
 | Your follow-up message | **Done** for this repo (only this file applies here) |
 | Last updated | 2026-11-23 |
@@ -15,7 +15,7 @@
 
 Tests: 14 pass in this repo. They use made-up data and fakes only: nothing ever calls SSICRM or Zone 2, and the tests never read the real `config.ini`. At the very end the tests are removed from the branch and kept on a local branch (see "Not done").
 
-Commit hashes marked "this commit" or "filled in at the next checkpoint" are added in a `docs: update Progress.md` commit at each checkpoint, because a commit cannot contain its own hash.
+Commit hashes are filled in by a `docs: update Progress.md` commit at each checkpoint, because a commit cannot contain its own hash. Hashes are as of checkpoint 2.
 
 ---
 
@@ -37,7 +37,7 @@ Commit hashes marked "this commit" or "filled in at the next checkpoint" are add
 - **Staff will see:** nothing.
 - **Switch:** none.
 - **Tests:** none (documentation only).
-- **Commit:** this commit, "docs: add Progress.md for the doc bot fixes" (hash filled in at the next checkpoint)
+- **Commit:** `298c018` docs: add Progress.md for the doc bot fixes
 
 ---
 
@@ -53,16 +53,18 @@ Nothing in the tests can prove these; check them on real documents.
 
 - That SSICRM accepts a non-empty `description` when the document is saved, keeps it, and shows it to staff (the old code always sent an empty one).
 - Whether SSICRM limits the length of the description (Zone 2's summaries have been 376 characters at most over the last 30 days).
+- With cdszone2's Part B, a document that fails three times comes back as a normal answer: status 3, an empty category and the title "Processing failed 3 times - map manually". That SSICRM accepts that save, and shows it as an Unknown document to map by hand.
+- That a 503 from Zone 2 still puts the document back in the queue (it is a non-200 answer, which the organizer already handles).
 
 ## Before deploying
 
-- **Secrets and access.** Nothing new for the organizer. If cdszone2 later runs with `API_AUTH_MODE=enforce`, the organizer's `[cdszone2]` username and password must match cdszone2's `[api_auth]` values (Part B).
+- **Secrets and access.** Nothing new to install, but one value must change together with cdszone2: the organizer's `[cdszone2]` username and password (in its `config.ini`, or the environment variables `CDS_USER` and `CDS_PASS`) must be exactly cdszone2's new `[api_auth]` values, or the organizer will be refused once cdszone2 runs with `API_AUTH_MODE=enforce`. Run cdszone2 in `log` mode first and check the organizer produces no log lines (see `../cdszone2/Progress.md`).
 - **Password to rotate.** The MongoDB password that was in the transferrer's docs (see the transferrer's `Progress.md`). It was not found in this repo.
 - **Deploy order.** (1) cdszone2, (2) the organizer, (3) the transferrer. cdszone2 first because it removes full account numbers and SSN digits from the summary this repo now saves into SSICRM.
 - **Switch values to start with.** None in this repo.
 
 ## Not done
 
-- Part B (cdszone2) and Part C (Bank Statements, in the transferrer) are not started.
+- Part C (Bank Statements, in the transferrer) is not started.
 - The organizer still puts a document back in the queue on any non-200 answer from Zone 2, with no limit (one document was processed 202 times). You asked me not to change that here; cdszone2's Part B adds the "after 3 failures, stop" rule on its side.
 - The tests are still in the repo. At the end of the work they are removed from `fix/doc-bot-review-tasks` and kept on a local branch `fix/doc-bot-review-tasks-tests` (not pushed).
