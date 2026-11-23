@@ -8,14 +8,14 @@
 | Base commit | `86ca993` (`origin/develop`, "Update README.md") |
 | Part A (fixes in the transferrer and organizer) | **Done** (the organizer's only item is C11) |
 | Part B (cdszone2) | **Done** (Z1, the API login, dropped at An's request; see `../cdszone2/Progress.md`) |
-| Part C (Bank Statements, in the transferrer) | **Not started** |
+| Part C (Bank Statements, in the transferrer) | **Done**, except that the back-test tool (C1) has not been run on real data (see the transferrer's `Progress.md`) |
 | Your follow-up message | **Done** for this repo (only this file applies here) |
 | Last updated | 2026-11-23 |
 | Other repos | `../crm-document-transferrer/Progress.md` and `../cdszone2/Progress.md` (same branch name) |
 
 Tests: 23 pass in this repo. They use made-up data and fakes only: nothing ever calls SSICRM or Zone 2, and the tests never read the real `config.ini`. At the very end the tests are removed from the branch and kept on a local branch (see "Not done").
 
-Commit hashes are filled in by a `docs: update Progress.md` commit at each checkpoint, because a commit cannot contain its own hash. Hashes are as of checkpoint 2.
+Commit hashes are filled in by a `docs: update Progress.md` commit at each checkpoint, because a commit cannot contain its own hash. Hashes are as of checkpoint 3.
 
 ---
 
@@ -27,7 +27,7 @@ Commit hashes are filled in by a `docs: update Progress.md` commit at each check
 - **Staff will see:** The document in SSICRM now has the Zone 2 summary as its description. Until cdszone2's Part B is deployed that summary can contain a full account number and the last four digits of an SSN, so deploy cdszone2 first.
 - **Switch:** none, always on.
 - **Tests:** 23 (14 from the first commit, 9 for the length limit: exactly 500 is kept, 501, 800 and 5,000 characters are cut, the cut with and without a space at the end, characters not bytes, only the description changes, and a long summary end to end). The summary reaches the save request end to end (fails on the old code); a missing or null summary still saves an empty one; the other fields are unchanged; a failed Zone 2 call still puts the document back to status 0 and a good one does not; the config isolation. (9 fail on the old code.)
-- **Commits:** `9dbf2fc` fix: carry the Zone 2 summary into the saved document description (C11); the 500-character cut is a second commit, "fix: keep the saved description within the CRM's 500-character limit (C11)" (hash filled in at the next checkpoint)
+- **Commits:** `9dbf2fc` fix: carry the Zone 2 summary into the saved document description (C11); `70bbd1f` fix: keep the saved description within the CRM's 500-character limit (C11)
 
 ## Docs: this file
 
@@ -37,7 +37,7 @@ Commit hashes are filled in by a `docs: update Progress.md` commit at each check
 - **Staff will see:** nothing.
 - **Switch:** none.
 - **Tests:** none (documentation only).
-- **Commit:** `298c018` docs: add Progress.md for the doc bot fixes
+- **Commits:** `298c018` docs: add Progress.md for the doc bot fixes; `e5ad2de` and `70d5dda` docs: update Progress.md (checkpoints 1 and 2); `a58cd55` docs: record the facts confirmed in the CRM code
 
 ---
 
@@ -72,6 +72,6 @@ Nothing in the tests can prove these; check them on real documents.
 
 ## Not done
 
-- Part C (Bank Statements, in the transferrer) is not started.
+- Nothing for Part C in this repo. In the transferrer, the back-test tool (C1) is built but has not been run on real data.
 - The organizer still puts a document back in the queue on any non-200 answer from Zone 2, with no limit (one document was processed 202 times). You asked me not to change that here; cdszone2's Part B adds the "after 3 failures, stop" rule on its side.
 - The tests are still in the repo. At the end of the work they are removed from `fix/doc-bot-review-tasks` and kept on a local branch `fix/doc-bot-review-tasks-tests` (not pushed).
