@@ -68,21 +68,23 @@ class SSICRMService:
         title: str,
         category: str,
         status: int,
+        description: Optional[str] = "",
     ) -> Optional[Dict[str, Any]]:
         """
         Updates unmapped document fields in SSICRM.
         'category' should be the UUID returned by CDS (category_uuid) if SSICRM expects UUID.
+        'description' is the CDS summary of the document ("" when there is none).
         """
         self._require_auth()
         headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
-        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}" 
+        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}"
         data = {
             "documentId": document_id,
             "profileId": profile_id,
             "liabilityId": liability_id,
             "title": title,
             "category": category,
-            "description": "",
+            "description": description or "",
             "status": status,
         }
         res = self.r.put(url, json=data, headers=headers, timeout=60)

@@ -55,6 +55,7 @@ class DocumentProcessingFlow:
                     title=norm.get("title") or filename,
                     category=norm.get("category_uuid") or "",
                     status=norm.get("status") if norm.get("status") is not None else 0,
+                    description=norm.get("description") or "",
                 )
                 result["saved"] = save_resp is not None
                 result["save_response"] = save_resp

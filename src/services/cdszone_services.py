@@ -41,7 +41,7 @@ class CDSZone2Service:
     def normalize_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         """
         Normalizes CDS responses into:
-          status, title, category_uuid, ProfileId, LiabilityId
+          status, title, category_uuid, ProfileId, LiabilityId, description
         """
         if not isinstance(payload, dict):
             return {
@@ -50,6 +50,7 @@ class CDSZone2Service:
                 "category_uuid": None,
                 "ProfileId": None,
                 "LiabilityId": None,
+                "description": None,
             }
         return {
             "status": payload.get("status"),
@@ -57,4 +58,5 @@ class CDSZone2Service:
             "category_uuid": payload.get("category_uuid"),
             "ProfileId": payload.get("ProfileId"),
             "LiabilityId": payload.get("LiabilityId"),
+            "description": payload.get("description"),
         }
