@@ -7,7 +7,7 @@
 | Branch | `fix/doc-bot-review-tasks` (never pushed or merged by the assistant) |
 | Base commit | `86ca993` (`origin/develop`, "Update README.md") |
 | Part A (fixes in the transferrer and organizer) | **Done** (the organizer's only item is C11) |
-| Part B (cdszone2) | **Done** (see `../cdszone2/Progress.md`) |
+| Part B (cdszone2) | **Done** (Z1, the API login, dropped at An's request; see `../cdszone2/Progress.md`) |
 | Part C (Bank Statements, in the transferrer) | **Not started** |
 | Your follow-up message | **Done** for this repo (only this file applies here) |
 | Last updated | 2026-11-23 |
@@ -58,7 +58,7 @@ Nothing in the tests can prove these; check them on real documents.
 
 ## Before deploying
 
-- **Secrets and access.** Nothing new to install, but one value must change together with cdszone2: the organizer's `[cdszone2]` username and password (in its `config.ini`, or the environment variables `CDS_USER` and `CDS_PASS`) must be exactly cdszone2's new `[api_auth]` values, or the organizer will be refused once cdszone2 runs with `API_AUTH_MODE=enforce`. Run cdszone2 in `log` mode first and check the organizer produces no log lines (see `../cdszone2/Progress.md`).
+- **Secrets and access.** Nothing new to install or change. The organizer's own login settings are untouched (the cdszone2 API login, Z1, was dropped).
 - **Password to rotate.** The MongoDB password that was in the transferrer's docs (see the transferrer's `Progress.md`). It was not found in this repo.
 - **Deploy order.** (1) cdszone2, (2) the organizer, (3) the transferrer. cdszone2 first because it removes full account numbers and SSN digits from the summary this repo now saves into SSICRM.
 - **Switch values to start with.** None in this repo.
