@@ -25,7 +25,7 @@ Two flows ship in the image. `ORGANIZER_FLOW` picks one:
 ```
 crm-document-organizer (every 5 min, RUN_MINUTES time box)        cdszone2 /api/organizer/v2
 Pass 1  page UnMappedMail/search + UnMappedDocument/search (300/page)
-        bulk upsert doc_org_emails / doc_org_files (idempotent)
+        bulk upsert crm-doc-organizer-emails / crm-doc-organizer-files (idempotent)
 Pass 2  N workers (settings.workers), each with its own HTTP sessions:
         lease a file in Mongo + set CRM pending
         preview -> download -> sha256 + size / image size / pdf pages
@@ -62,10 +62,10 @@ the learn job uses to propose junk candidates.
 
 | Collection        | One document per | Organizer writes |
 | ----------------- | ---------------- | ---------------- |
-| `doc_org_emails`  | UnMappedMail (`_id` = mail id, lower-case) | sync fields, `file_count`, `check`, `stage` |
-| `doc_org_files`   | UnMappedDocument (`_id` = document id, lower-case) | sync fields, `keys`, `file`, `check`, `crm_write`, `stage`, lease; learn job: `truth`, `memory.label`, `memory.strength`, `next_check_at` |
-| `doc_org_rules`   | learned key (`<key_type>:<key_value>:<target_type>`) | hash counters; learn job rules with `set_by = "learner"` |
-| `doc_org_system`  | `settings` doc + one `run` row per organizer / learn / golden run (90-day TTL) | run rows, learn lock |
+| `crm-doc-organizer-emails`  | UnMappedMail (`_id` = mail id, lower-case) | sync fields, `file_count`, `check`, `stage` |
+| `crm-doc-organizer-files`   | UnMappedDocument (`_id` = document id, lower-case) | sync fields, `keys`, `file`, `check`, `crm_write`, `stage`, lease; learn job: `truth`, `memory.label`, `memory.strength`, `next_check_at` |
+| `crm-doc-organizer-rules`   | learned key (`<key_type>:<key_value>:<target_type>`) | hash counters; learn job rules with `set_by = "learner"` |
+| `crm-doc-organizer-system`  | `settings` doc + one `run` row per organizer / learn / golden run (90-day TTL) | run rows, learn lock |
 
 cdszone2 owns the `ai` and `memory.text/vector` fields and creates the indexes. Field names live in
 `src/doc_org_fields.py`, a copy of cdszone2's module: change both repos together. No file bytes,
@@ -75,7 +75,7 @@ SSN, full account numbers or full email bodies are stored (subject ≤ 200 chars
 The organizer also stores `crm: {status, synced_at}` on each file. A worker only leases a file seen
 in the CRM queue within `FRESH_MINUTES`, so a file a human already handled is never set back to pending.
 
-### Settings (`doc_org_system`, `_id = "settings"`)
+### Settings (`crm-doc-organizer-system`, `_id = "settings"`)
 
 Read at the start of every run; created with these defaults when missing:
 
@@ -206,7 +206,7 @@ Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`:
 | `CDS_URL`    | `https://api.cdszone2.com/api/organizer/process` (v1) |
 | `CDS_V2_URL` | `https://api.cdszone2.com/api/organizer/v2`      |
 | `MONGO_DB`   | `cts-database`                                   |
-| `DOC_ORG_PREFIX` | `doc_org_`                                   |
+| `DOC_ORG_PREFIX` | `crm-doc-organizer-`                                   |
 | `JUNK_HASH_COLLECTION` | `crm-doc-orgainzer-attachment_hashes` (v1 only) |
 
 ### Environment variables
