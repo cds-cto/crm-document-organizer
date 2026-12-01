@@ -22,3 +22,6 @@ class APP_SETTING:
     CDS_URL = "https://api.cdszone2.com/api/organizer/process"
     MONGO_DB = "cts-database"
     JUNK_HASH_COLLECTION = "crm-doc-orgainzer-attachment_hashes"
+    # v2 (email-first flow, see README "Doc organizer v2")
+    CDS_V2_URL = "https://api.cdszone2.com/api/organizer/v2"
+    DOC_ORG_PREFIX = "doc_org_"

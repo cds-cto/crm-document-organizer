@@ -1,10 +1,63 @@
 import os, io, json, mimetypes, requests
+from email.utils import parseaddr
 from urllib.parse import urlparse, unquote
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from constant import APP_SETTING
 
 SSICRM_MAIN_URL = APP_SETTING.SSICRM_URL
+PAGE_SIZE = 300
+EMAIL_ORIGIN_TYPE = 4
+
+
+def first_value(row: Dict[str, Any], *names: str) -> Any:
+    for name in names:
+        value = row.get(name)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def read_mail_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Map one UnMappedMail/search row to our names.
+    The SSICRM field names are not confirmed yet: fix them here only."""
+    name, address = parseaddr(str(first_value(row, "from", "sender", "senderEmail", "fromAddress", "fromEmail") or ""))
+    address = (address or "").strip().lower()
+    return {
+        "mail_id": first_value(row, "mailId", "id"),
+        "status": first_value(row, "status"),
+        "sender_email": address or None,
+        "sender_domain": address.rpartition("@")[2] if "@" in address else None,
+        "sender_name": first_value(row, "senderName", "fromName") or name or "",
+        "subject": first_value(row, "subject") or "",
+        "body": first_value(row, "body", "bodyText", "content") or "",
+        "received_at": first_value(row, "receivedDate", "receivedAt", "createdDate"),
+    }
+
+
+def read_document_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Map one UnMappedDocument/search row. mail_id is set only for files that came from an email."""
+    try:
+        origin_type = int(first_value(row, "originDocumentReferenceType"))
+    except (TypeError, ValueError):
+        origin_type = None
+    return {
+        "file_id": first_value(row, "documentId"),
+        "status": first_value(row, "status"),
+        "origin_type": origin_type,
+        "mail_id": first_value(row, "originDocumentReferenceId") if origin_type == EMAIL_ORIGIN_TYPE else None,
+        "name": first_value(row, "fileName", "name", "title") or "",
+    }
+
+
+def read_document_state(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Map one UnMappedDocument read to the fields the learn job compares."""
+    return {
+        "profile_id": first_value(row, "profileId"),
+        "liability_id": first_value(row, "liabilityId"),
+        "category": first_value(row, "category", "categoryId"),
+        "status": first_value(row, "status"),
+    }
 
 class SSICRMService:
     """
@@ -28,23 +81,52 @@ class SSICRMService:
             return True
         raise RuntimeError(f"Can't log in to SSICRM (status {res.status_code}): {res.text[:200]}")
 
+    def make_worker_copy(self) -> "SSICRMService":
+        """Same login, own HTTP session: a requests.Session must not be shared between threads."""
+        copy = SSICRMService()
+        copy.token = self.token
+        copy.refresh_token = self.refresh_token
+        return copy
+
     # ------------------ Unmapped search ------------------
-    def search_unmapped_documents(self) -> List[Dict[str, Any]]:
+    def search_page(self, path: str, start: int = 0, length: int = PAGE_SIZE) -> List[Dict[str, Any]]:
+        """One page of an SSICRM search with status = 0 (unmapped)."""
         self._require_auth()
         headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
-        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/search"
+        url = f"{SSICRM_MAIN_URL}/{path}/search"
         data = {
-            "start": 0,
-            "length": 300,
+            "start": start,
+            "length": length,
             "columns": [
                 {"columnName": "status", "search": {"value": 0, "operator": 0}},
-                # {"columnName": "originDocumentReferenceType", "search": {"value": "1", "operator": 0}}
             ]
         }
         res = self.r.post(url, json=data, headers=headers, timeout=60)
         res.raise_for_status()
         payload = res.json()
         return (payload.get("data") or {}).get("data") or []
+
+    def search_unmapped_documents(self, start: int = 0, length: int = PAGE_SIZE) -> List[Dict[str, Any]]:
+        return self.search_page("UnMappedDocument", start, length)
+
+    def search_unmapped_emails(self, start: int = 0, length: int = PAGE_SIZE) -> List[Dict[str, Any]]:
+        return self.search_page("UnMappedMail", start, length)
+
+    # ------------------ Document state (learn job) ------------------
+    def get_document_state(self, document_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        """Current CRM fields per document id. Ids the API no longer knows (404) are left out."""
+        self._require_auth()
+        headers = {"authorization": f"Bearer {self.token}"}
+        out: Dict[str, Dict[str, Any]] = {}
+        for document_id in document_ids:
+            res = self.r.get(f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}", headers=headers, timeout=60)
+            if res.status_code == 404:
+                continue
+            res.raise_for_status()
+            row = (res.json() or {}).get("data")
+            if isinstance(row, dict):
+                out[document_id] = read_document_state(row)
+        return out
 
     # ------------------ Preview URL ------------------
     def preview_document(self, document_id: str) -> Optional[str]:
