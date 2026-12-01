@@ -1,16 +1,26 @@
 from typing import Any, Dict, List, Optional
 from services.cdszone_services import CDSZone2Service
 from services.crm_service import SSICRMService
+from services.junk_file_service import JunkFileService
 
 import os,time
 
 class DocumentProcessingFlow:
     """
-    Implements: search → preview → download → post to CDS → save back to SSICRM
+    Implements: search → preview → download → junk check → post to CDS → save back to SSICRM
     """
-    def __init__(self, crm: SSICRMService, cds: CDSZone2Service):
+    def __init__(self, crm: SSICRMService, cds: CDSZone2Service, junk_files: JunkFileService):
         self.crm = crm
         self.cds = cds
+        self.junk_files = junk_files
+
+    def check_if_junk(self, document_id: str, file_hash: str) -> bool:
+        # Fail open: a lookup error must never delete a document
+        try:
+            return self.junk_files.is_junk(file_hash)
+        except Exception as e:
+            print(f"WARNING: junk lookup failed for {document_id} ({file_hash}): {type(e).__name__}: {e}")
+            return False
 
     def process_document(self, document_id: str, save_to_ssicrm: bool = True) -> Dict[str, Any]:
         """
@@ -21,6 +31,8 @@ class DocumentProcessingFlow:
             "documentId": document_id,
             "preview_url": None,
             "filename": None,
+            "file_hash": None,
+            "junk_deleted": False,
             "cds_http_status": None,
             "cds_payload": None,
             "saved": False,
@@ -40,12 +52,22 @@ class DocumentProcessingFlow:
             file_buf, filename, mime_type = self.crm.download_file(preview_url)
             result["filename"] = filename
 
-            # 3) CDS post
+            # 3) junk check: known junk attachments are deleted, never sent to CDS
+            file_hash = self.junk_files.get_file_hash(file_buf)
+            result["file_hash"] = file_hash
+            if self.check_if_junk(document_id, file_hash):
+                if save_to_ssicrm:
+                    result["junk_deleted"] = self.crm.delete_document(document_id)
+                    if not result["junk_deleted"]:
+                        result["error"] = "Junk delete failed"
+                return result
+
+            # 4) CDS post
             status, payload = self.cds.post_file(file_buf, filename, mime_type, document_id)
             result["cds_http_status"] = status
             result["cds_payload"] = payload
 
-            # 4) Save back to SSICRM (optional)
+            # 5) Save back to SSICRM (optional)
             if save_to_ssicrm and status == 200 and isinstance(payload, dict):
                 norm = self.cds.normalize_payload(payload)
                 save_resp = self.crm.save_changes(
@@ -80,16 +102,21 @@ class DocumentProcessingFlow:
             print(f"Setting document {doc_id} to pending...")
             self.crm.set_pending(doc_id)
 
-            saved = False
+            done = False
             try:
                 print(f"Processing document {doc_id}...")
                 r = self.process_document(doc_id, save_to_ssicrm=save_to_ssicrm)
-                saved = bool(r.get("saved"))
-                print(f"[{doc_id}] → {r.get('filename')} → CDS {r.get('cds_http_status')} {'(saved)' if saved else ''}")
+                done = bool(r.get("saved") or r.get("junk_deleted"))
+                if r.get("junk_deleted"):
+                    print(f"[{doc_id}] → {r.get('filename')} → junk ({r.get('file_hash')}) (deleted)")
+                elif r.get("error"):
+                    print(f"[{doc_id}] → {r.get('filename')} → ERROR {r.get('error')}")
+                else:
+                    print(f"[{doc_id}] → {r.get('filename')} → CDS {r.get('cds_http_status')} {'(saved)' if done else ''}")
                 results.append(r)
             finally:
-                # If saving failed (e.g., CDS 4xx/5xx or SSICRM save error), return doc to queue
-                if save_to_ssicrm and not saved:
+                # If saving or junk delete failed (e.g., CDS 4xx/5xx or SSICRM error), return doc to queue
+                if save_to_ssicrm and not done:
                     try:
                         self.crm.clear_pending(doc_id)
                         print(f"Cleared pending for {doc_id} after failure.")

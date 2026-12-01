@@ -37,12 +37,17 @@ Pipeline steps (`DocumentProcessingFlow.process_all_unmapped`):
 3. **Preview** – `POST /UnMappedDocument/{id}/preview` returns a temporary download URL.
 4. **Download** – the file is streamed into memory; filename and MIME type are derived from
    the response headers (falling back to the URL path / `mimetypes`).
-5. **Classify** – the file is posted as multipart `file` to the CDS organizer endpoint with
+5. **Junk check** – the SHA-256 of the file bytes (lowercase hex) is looked up as `_id` in the
+   Mongo collection `crm-doc-orgainzer-attachment_hashes` (`cts-database`). If the row has
+   `kind = junk` and `status = active`, the document is deleted with
+   `DELETE /UnMappedDocument/{id}` and never sent to CDS. `candidate` rows are not deleted. If the
+   Mongo lookup fails, the document is processed normally (nothing is deleted).
+6. **Classify** – the file is posted as multipart `file` to the CDS organizer endpoint with
    HTTP Basic Auth. CDS returns `status`, `title`, `category_uuid`, `ProfileId`, and
    `LiabilityId`.
-6. **Save** – when CDS returns HTTP 200, the normalized fields are written back via
+7. **Save** – when CDS returns HTTP 200, the normalized fields are written back via
    `PUT /UnMappedDocument/{id}`.
-7. **Recover** – if CDS fails or the save fails, the document's pending flag is cleared so it
+8. **Recover** – if CDS fails, the save fails, or the junk delete fails, the document's pending flag is cleared so it
    returns to the unmapped queue for a future run.
 
 A short configurable sleep (`PER_DOC_SLEEP_SECS`, default `0.8s`) is applied between
@@ -61,6 +66,7 @@ crm-document-organizer/
 │       ├── crm_service.py                   # SSICRMService – SSICRM REST client
 │       ├── cdszone_services.py              # CDSZone2Service – CDS organizer client
 │       ├── crm_organizer_scheduler.py       # DocumentProcessingFlow – orchestration
+│       ├── junk_file_service.py             # JunkFileService – junk attachment hash lookup (Mongo)
 │       └── gcloud_service.py                # GoogleCloudServices – Secret Manager client
 ├── Dockerfile
 ├── docker-compose.yml
@@ -77,6 +83,7 @@ Credentials are read from **GCP Secret Manager** at startup (`src/start_up.py`).
 | ----------------------------------------- | -------------------------------- | --------------- |
 | `SSICRM_LOGIN`                            | `ssicrm-login-cred-docorganizer` | `user:password` |
 | `CDS_LOGIN`                               | `cdszone2-auth-api-cred`         | `user:password` |
+| `MONGO_URI`                               | `MONGO-URI-CRM-DOCUMENT-ORGANIZER` | Mongo connection string |
 
 Only the first `:` splits the value, so the password may contain `:`.
 
@@ -86,6 +93,8 @@ Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`:
 | ---------- | ------------------------------------------------ |
 | `SSICRM_URL` | `https://ssiapi.com/api`                       |
 | `CDS_URL`    | `https://api.cdszone2.com/api/organizer/process` |
+| `MONGO_DB`   | `cts-database`                                   |
+| `JUNK_HASH_COLLECTION` | `crm-doc-orgainzer-attachment_hashes`  |
 
 ### Environment variables
 
@@ -96,7 +105,7 @@ Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`:
 | `PER_DOC_SLEEP_SECS`             | Delay between documents, default `0.8` seconds                 |
 
 The service account `crm-document-organizer@polling-apps.iam.gserviceaccount.com` has
-`roles/secretmanager.secretAccessor` on both secrets. Locally, use its key file
+`roles/secretmanager.secretAccessor` on all three secrets. Locally, use its key file
 `crm-document-organizer-gcp-secret.json` in the repo root (**gitignored**, never commit it).
 
 ## Prerequisites

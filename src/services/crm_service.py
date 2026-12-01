@@ -137,6 +137,16 @@ class SSICRMService:
             return None
         return res.json()
 
+    def delete_document(self, document_id: str) -> bool:
+        self._require_auth()
+        headers = {"authorization": f"Bearer {self.token}"}
+        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}"
+        res = self.r.delete(url, headers=headers, timeout=60)
+        if res.status_code not in (200, 204):
+            print(f"Failed to delete document {document_id}. Status code: {res.status_code}; Body: {res.text[:400]}")
+            return False
+        return True
+
     # ------------------ Download helper ------------------
     def download_file(self, file_url: str) -> Tuple[io.BytesIO, str, str]:
         with self.r.get(file_url, stream=True, timeout=120) as resp:

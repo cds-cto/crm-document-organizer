@@ -3,7 +3,7 @@ import json
 import debugpy
 
 from constant import GCP_SECRET
-from services import SSICRMService, CDSZone2Service, DocumentProcessingFlow
+from services import SSICRMService, CDSZone2Service, DocumentProcessingFlow, JunkFileService
 from start_up import register_startup_event, split_user_pass
 
 # Debug
@@ -19,10 +19,14 @@ def main():
     crm.login(ssicrm_user, ssicrm_pass)
 
     cds = CDSZone2Service(username=cds_user, password=cds_pass)
-    flow = DocumentProcessingFlow(crm, cds)
+    junk_files = JunkFileService(GCP_SECRET.MONGO_URI.GCP_SECRET_VALUE)
+    flow = DocumentProcessingFlow(crm, cds, junk_files)
 
     # Single flow only: process ALL unmapped and save back to SSICRM
-    results = flow.process_all_unmapped(save_to_ssicrm=True, limit=None)
+    try:
+        results = flow.process_all_unmapped(save_to_ssicrm=True, limit=None)
+    finally:
+        junk_files.close()
     print(json.dumps(results, indent=2))
 
 

@@ -10,8 +10,15 @@ class GCP_SECRET:
         GCP_SECRET_NAME = "cdszone2-auth-api-cred"
         GCP_SECRET_VALUE = None
 
+    # MongoDB connection string
+    class MONGO_URI:
+        GCP_SECRET_NAME = "MONGO-URI-CRM-DOCUMENT-ORGANIZER"
+        GCP_SECRET_VALUE = None
+
 
 # ********** App Settings (not secret) **********
 class APP_SETTING:
     SSICRM_URL = "https://ssiapi.com/api"
     CDS_URL = "https://api.cdszone2.com/api/organizer/process"
+    MONGO_DB = "cts-database"
+    JUNK_HASH_COLLECTION = "crm-doc-orgainzer-attachment_hashes"
