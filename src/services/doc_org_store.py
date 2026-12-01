@@ -265,7 +265,7 @@ class DocOrgStore:
 
     # ------------------ Rule writes (learn job) ------------------
     def upsert_rule(self, rule_id: str, key_type: str, key_value: str, target_type: str, target_value: Any,
-                    status: str, stats: dict, version: int) -> bool:
+                    status: str, stats: dict, version: int, extra: Optional[dict] = None) -> bool:
         """Never touches a rule a human set: the filter skips it, and the insert then hits the same _id."""
         now = now_utc()
         try:
@@ -274,7 +274,7 @@ class DocOrgStore:
                 {"$set": {"key_type": key_type, "key_value": key_value,
                           "target": {"type": target_type, "value": target_value}, "status": status,
                           "set_by": BY_LEARNER, "set_at": now, "stats": stats, "version": version,
-                          "updated_at": now},
+                          "updated_at": now, **(extra or {})},
                  "$setOnInsert": {"created_at": now}},
                 upsert=True)
         except DuplicateKeyError:
