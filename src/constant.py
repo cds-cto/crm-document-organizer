@@ -18,10 +18,10 @@ class GCP_SECRET:
 
 # ********** App Settings (not secret) **********
 class APP_SETTING:
-    SSICRM_URL = "https://ssiapi.com/api"
-    CDS_URL = "https://api.cdszone2.com/api/organizer/process"
+    SSICRM_URL = "https://ssiapi.com/api"  # production
+    # SSICRM_URL = "https://ssi-crm.com/api"  # Staging
+
     MONGO_DB = "cts-database"
-    JUNK_HASH_COLLECTION = "crm-doc-orgainzer-attachment_hashes"
-    # v2 (email-first flow, see README "Doc organizer v2")
-    CDS_V2_URL = "https://api.cdszone2.com/api/organizer/v2"
+    # CDS_V2_URL = "http://host.docker.internal:80/api/organizer/v2" # local cdszone2 seen from the organizer container
+    CDS_V2_URL = "https://api.cdszone2.com/api/organizer/v2"  # production
     DOC_ORG_PREFIX = "crm-doc-organizer-"  # same as cdszone2 [DOC_ORG] collection_prefix

@@ -1,7 +1,6 @@
 import io
 import os
 import sys
-import threading
 import uuid
 
 import mongomock
@@ -56,19 +55,6 @@ def store(db):
 @pytest.fixture
 def real_mongo():
     return bool(os.getenv("TEST_MONGO_URI"))
-
-
-def make_server_atomic(collection):
-    """mongomock runs find_one_and_update as find + update, which a real server does as one atomic step.
-    Wrap it in a lock so thread tests check our filter, not mongomock's missing atomicity."""
-    lock = threading.Lock()
-    original = collection.find_one_and_update
-
-    def locked(*args, **kwargs):
-        with lock:
-            return original(*args, **kwargs)
-
-    collection.find_one_and_update = locked
 
 
 def image_bytes(fmt: str, size=(1, 1)) -> bytes:

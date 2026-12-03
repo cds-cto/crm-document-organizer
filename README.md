@@ -10,37 +10,51 @@ later run.
 
 The job processes unmapped work for a fixed time box and then exits — it is designed to be
 run on a schedule (e.g. a cron job or a Cloud Run / Kubernetes scheduled task), not as a
-long-running service. The same image also runs a nightly **learn job**
-(`python src/learn_main.py`) that turns what humans finally kept in SSICRM into rules.
+long-running service. The same image also runs the **learn job**
+(`JOB=learn python src/main.py`, every day at 12 AM PST) that turns what
+humans finally kept in SSICRM into rules.
 
-Two flows ship in the image. `ORGANIZER_FLOW` picks one:
+The organizer runs an unmapped-document flow with a Mongo work queue, parallel workers, a junk
+check without AI, and cdszone2 `/api/organizer/v2`.
 
-| `ORGANIZER_FLOW` | Flow |
-| ---------------- | ---- |
-| `v2` (default)   | Email-first flow with a Mongo work queue, parallel workers, junk check without AI, cdszone2 `/api/organizer/v2` (below) |
-| `v1`             | The old sequential loop and cdszone2 `/api/organizer/process` (rollback only; see [v1 flow](#v1-flow-rollback)) |
+The organizer handles unmapped **documents** only. Unmapped emails (UnMappedMail sync, email
+check, `/email/classify`) moved out to a separate project; see
+[docs/unmapped-email-handoff.md](docs/unmapped-email-handoff.md). A document that came from an
+email still sends its `mail_id` to `/file/classify`, and cdszone2 gets the sender's profile from
+SQL (`UnMappedEmails.SentFrom` -> active `Profiles` by email contact).
 
-## Doc organizer v2
+## Doc organizer flow
 
 ```
-crm-document-organizer (every 5 min, RUN_MINUTES time box)        cdszone2 /api/organizer/v2
-Pass 1  page UnMappedMail/search + UnMappedDocument/search (300/page)
-        bulk upsert crm-doc-organizer-emails / crm-doc-organizer-files (idempotent)
-Pass 2  N workers (settings.workers), each with its own HTTP sessions:
-        lease a file in Mongo + set CRM pending
+crm-document-organizer (every 3 hours, RUN_MINUTES time box)        cdszone2 /api/organizer/v2
+Document flow (RUN_MINUTES time box)
+Pass 1  page UnMappedDocument/search (300/page)
+        bulk upsert crm-doc-organizer-files (idempotent)
+Pass 2  read the to-do files once, split them between N workers in code (settings.workers),
+        each worker with its own HTTP sessions; no lock in Mongo:
+        take the next file + set CRM pending
         preview -> download -> sha256 + size / image size / pdf pages
         junk check (hash rule + score, no AI)
           junk          -> shadow: record only | live + junk_delete_on: DELETE in SSICRM
-          needed/unsure -> POST /email/classify (once per email) ──────► email type / profile
-                           POST /file/classify (multipart file, file_id, mail_id) ► v1 fields +
+          needed/unsure -> POST /file/classify (multipart file, file_id, mail_id, profile_id) ► title / category /
+                                                                           profile / liability +
                                                                            confidence / route / decision_by
-                           shadow: save like v1 | live: save when route is auto / auto_sample,
-                           leave "review" files in the CRM queue
+                           profile_id = the profile the CRM row already has (hint for the SQL search);
+                           pending, clear pending and save keep that profile / liability when the AI finds none
+                           shadow and live: save only when route is auto / auto_sample,
+                           leave "review" files in the CRM queue untouched
+                           title: pending / clear pending send back the CRM row title (crm.title),
+                           never the storage file name
         on any failure: stage=failed, last_error, clear pending (retried later, max 5 tries)
+        cdszone2 422 (file the AI can never read: password PDF, type not supported) or 413 (file too big):
+                        stage=failed, attempts=5 at once, clear pending -> never retried,
+                        stays in the CRM queue for a human (counted as bad_file)
 
-learn job (nightly, python src/learn_main.py)
-        compare_with_crm -> truth | label_memory | make_rules | update_hash_kinds
-        --golden (weekly): POST /golden/guess per golden file -> accuracy run row
+learn job (every day at 12 AM PST, JOB=learn python src/main.py)
+        CRM status 4 (Transferred), created or transferred in the last 3 days, oldest 5000 -> truth | label_memory | make_rules
+        CRM status 6 (Retention), created or retained in the last 3 days, oldest 5000 -> hash rules -> active junk | update_hash_kinds
+        JOB=golden_check (weekly): POST /golden/guess per golden file, compared with truth.category_uuid
+        (else memory.label.category_uuid) -> accuracy in the job log
 ```
 
 ### Junk check
@@ -48,10 +62,12 @@ learn job (nightly, python src/learn_main.py)
 Runs in the organizer, never calls an LLM (`src/services/junk_file_service.py`):
 
 - A file is **never junk** when its MIME type is a document type (`DOC_MIMES` in
-  `src/doc_org_fields.py`: pdf, doc, docx, xls, xlsx, tif), it is the only file of its email (or it
-  did not come from an email), or its hash rule says `ever_kept_by_human` / active `needed`.
+  `src/doc_org_fields.py`: pdf, doc, docx, xls, xlsx, tif). Being the only file of an email does
+  not protect a file: an email can hold nothing but junk. The learn job never marks a hash as `needed`: two client files are
+  almost never byte-for-byte the same, so hash rules only record junk.
 - A file is **junk** only when the rule `file_hash:<sha256>:kind` is `active` with target `junk`.
-  Only a human promotes a junk candidate to `active`.
+  It becomes `active` when a human sets it, or when the learn job sees a file with that hash
+  removed in SSICRM (status 6, Retention).
 - Otherwise a score (small size, small image, auto name like `image001.png`, many sender domains,
   seen often) gives `unsure` at `settings.junk.score_min` or more, else `needed`. Both go to cdszone2.
 
@@ -62,18 +78,30 @@ the learn job uses to propose junk candidates.
 
 | Collection        | One document per | Organizer writes |
 | ----------------- | ---------------- | ---------------- |
-| `crm-doc-organizer-emails`  | UnMappedMail (`_id` = mail id, lower-case) | sync fields, `file_count`, `check`, `stage` |
-| `crm-doc-organizer-files`   | UnMappedDocument (`_id` = document id, lower-case) | sync fields, `keys`, `file`, `check`, `crm_write`, `stage`, lease; learn job: `truth`, `memory.label`, `memory.strength`, `next_check_at` |
+| `crm-doc-organizer-files`   | UnMappedDocument (`_id` = document id, lower-case) | sync fields, `file`, `check`, `crm_write`, `stage`, `attempts`; learn job: `truth`, `memory.label`, `memory.strength` |
 | `crm-doc-organizer-rules`   | learned key (`<key_type>:<key_value>:<target_type>`) | hash counters; learn job rules with `set_by = "learner"` |
-| `crm-doc-organizer-system`  | `settings` doc + one `run` row per organizer / learn / golden run (90-day TTL) | run rows, learn lock |
+| `crm-doc-organizer-system`  | `settings` doc | thresholds and versions (see below) |
+
+Only three rule ids exist, the same in both repos:
+
+| `_id` | `target.value` | Read by | Effect |
+| ----- | -------------- | ------- | ------ |
+| `file_hash:<sha256>:kind` | `junk` (`unknown` while it is only counters) | organizer junk check | `active` + `junk`: the file is junk, never sent to AI |
+| `sender_domain:<domain>:category` | category UUID | cdszone2 `classify_file`, `golden_guess` | a hint in the prompt only, never overrides the AI |
+| `sender_domain:<domain>:email_type` | `customer`, `creditor`, `law_firm`, `bank`, `marketing`, `system`, `unknown` | cdszone2 `classify_email` | sets the email type directly |
 
 cdszone2 owns the `ai` and `memory.text/vector` fields and creates the indexes. Field names live in
 `src/doc_org_fields.py`, a copy of cdszone2's module: change both repos together. No file bytes,
-SSN, full account numbers or full email bodies are stored (subject ≤ 200 chars, masked body excerpt
-≤ 300 chars, digit runs of 5+ become `#`).
+SSN or full account numbers are stored.
 
-The organizer also stores `crm: {status, synced_at}` on each file. A worker only leases a file seen
+`files.keys.sender_email` / `sender_domain` (read by the hash counters, the learn job's domain
+rules and cdszone2) were filled only by the email sync, so the organizer no longer writes them.
+They stay empty until the email project writes them.
+
+The organizer also stores `crm: {status, synced_at}` on each file. A run only takes a file seen
 in the CRM queue within `FRESH_MINUTES`, so a file a human already handled is never set back to pending.
+Each file is tried at most once per run and at most 5 times in total (`attempts`); a failed file is tried
+again on the next run. There is no lock in Mongo, so two organizer runs must never overlap.
 
 ### Settings (`crm-doc-organizer-system`, `_id = "settings"`)
 
@@ -81,101 +109,78 @@ Read at the start of every run; created with these defaults when missing:
 
 | Key | Default | Meaning |
 | --- | ------- | ------- |
-| `mode` | `shadow` | `shadow`: record every verdict, delete nothing, save every classified file like v1. `live`: follow `route` and `junk_delete_on` |
+| `mode` | `shadow` | `shadow`: record every verdict, delete nothing. `live`: also delete junk when `junk_delete_on`. Both save only `auto` / `auto_sample` results and leave `review` files in the CRM queue |
 | `junk_delete_on` | `false` | Live mode only: delete junk documents in SSICRM |
 | `workers` | `4` | Parallel workers in Pass 2 |
 | `rules_on` | `true` | Read by cdszone2 |
 | `junk` | `score_min 6, small_size 30000, small_side 200, domain_min 10, seen_min 30` | Junk score thresholds |
-| `learn` | `rule_right_min 3, domain_share_min 0.9, rule_wrong_max 1, no_change_days 7, lock_until null` | Learn job thresholds and lock |
+| `learn` | `rule_right_min 3, domain_share_min 0.9, rule_wrong_max 1` | Learn job thresholds. `machine_users` (default `["doc organizer"]`): SSICRM users whose transfers are machine work. Optional `look_back_days` (default 3) sets the CRM window; at most 5000 rows per status and date column are read (`SCAN_LIMIT`), and `transferred_hit_limit` / `removed_hit_limit` in the run counts show the cap was reached |
 | `rule_version` | `0` | Bumped on every rule status change |
 
 ### Learn job
 
 ```bash
-python src/learn_main.py             # nightly (02:00 ET): truth -> memory -> rules -> hash kinds
-python src/learn_main.py --golden    # weekly, and before/after a prompt change
-python src/learn_main.py --dry-run   # read and count only, writes nothing
+JOB=learn python src/main.py                  # every day at 12 AM PST
+JOB=golden_check python src/main.py           # weekly, and before/after a prompt change
+JOB=learn DRY_RUN=1 python src/main.py        # read and count only, writes nothing
 ```
 
-- **compare_with_crm** reads files whose `next_check_at` is due and their current SSICRM state
-  (`GET /UnMappedDocument/{id}`). A difference from the AI result is a `strong` truth; no change
-  for `no_change_days` on a finished document is a `weak` one. Documents still in the queue
-  (status 0/1) are checked again the next day.
-- **make_rules** promotes `sender_email → profile`, `sender_domain → category` (share ≥
-  `domain_share_min`) and `file_hash → category` rules after `rule_right_min` strong truths with no
-  wrong result, and disables them when the sender maps to more than one profile or is wrong more
-  than `rule_wrong_max` times.
-- **update_hash_kinds** marks a hash whose file ended up mapped to a profile as `needed` forever
-  (`ever_kept_by_human`), and proposes busy, mostly-`unsure` hashes as junk **candidates**.
+`src/main.py` is the only entry point. Env `JOB` picks the job: `organizer` (default), `learn` or
+`golden_check`; any other value prints `job_unknown` and exits 1. Every run prints a `job_start`
+line with the job name first.
+
+- **compare_with_crm** searches `UnMappedDocument` for status 4 (Transferred) created **or**
+  transferred (`transferredAt`) in the last `look_back_days` and compares each file the organizer knows (`ai` set) with the AI result.
+  A different answer is a `strong` truth. The same answer is `strong` when a human transferred it
+  (`transferredByName` not in `learn.machine_users`), and `weak` when a machine user transferred it,
+  or when nobody is named and the organizer saved it itself (`crm_write.action = "saved"`), so the AI
+  never learns from its own untouched answers. `truth.by` keeps `human`, `machine` or `unknown`. Rules and memory use `strong` truth only. If a
+  search row has no profile and no category, the file is skipped (`truth_skipped_empty`); SSICRM has no GET by id.
+  A truth set by a human through cdszone2's review endpoint (`source = "review_api"`) is never
+  replaced; those files are counted in `truth_kept_review`.
+- **label_memory** copies the truth to `memory.label` for cdszone2's retrieval memory.
+- **make_rules** promotes `sender_domain → category` rules (share ≥ `domain_share_min`) after
+  `rule_right_min` strong truths with no wrong result, and disables them when the share drops or
+  they are wrong more than `rule_wrong_max` times. It never learns a `file_hash → category` rule
+  (two client files are almost never the same bytes), and never a
+  `sender_email → profile` rule: a client can cancel a profile and sign up again with the same
+  email, so cdszone2 looks the sender's active profile up in SQL on every email.
+- **update_hash_kinds** only records junk. It searches status 6 (Retention: a human moved the file out of the queue) created or retained (`retentionAt`) in the same window and
+  sets every non-active hash rule whose `seen.example_file_ids` holds a removed id to `active` +
+  `junk`, except rules set by a human. Then it proposes busy, mostly-`unsure` hashes as junk
+  **candidates**.
 - The learner never changes a rule with `set_by = "human"`.
-- It holds `settings.learn.lock_until` (3 h). A second start while the lock is held prints
-  `learn_skipped` and exits 0. Any failure exits 1, so alert on the scheduler's job-failure signal.
-- Every run writes a `type = run` row (`kind = learn` or `golden_check`) with counts and errors.
+- The code does not check the clock: the scheduler decides when a job runs. Schedule
+  `JOB=learn` with cron `0 0 * * *` in time zone `America/Los_Angeles` (12 AM Pacific; it follows
+  daylight saving time). In UTC that is `0 8 * * *` in winter and `0 7 * * *` in summer.
+- The code takes no lock, so two learn runs must never overlap: keep the learn Cloud Run Job at
+  `--tasks=1 --parallelism=1` and do not start it by hand around 12 AM PST. Any failure exits 1,
+  so alert on the scheduler's job-failure signal.
+- Each run prints one JSON line (`learn_done` / `golden_check_done`) with counts and the error count; nothing is stored in Mongo.
 
 ### Logs
 
 One JSON line per file: `file_id, mail_id, verdict, route, confidence, decision_by, ms, error_type`.
 No bodies, no account numbers, no download URLs.
 
-## v1 flow (rollback)
-
-```
-SSICRM                          CDS Zone 2                     SSICRM
-  │                                 │                             │
-  ├─ search unmapped documents      │                             │
-  │                                 │                             │
-  └─ for each document:             │                             │
-        ├─ mark as "pending" ───────┼──────────────────────────► │
-        ├─ get preview/download URL │                             │
-        ├─ download file            │                             │
-        ├─ POST file ───────────────► classify (title, category,  │
-        │                              profileId, liabilityId)     │
-        ├─ save classification ──────┼──────────────────────────► │
-        └─ on failure: clear pending ┼──────────────────────────► │ (back to queue)
-```
-
-Pipeline steps (`DocumentProcessingFlow.process_all_unmapped`):
-
-1. **Search** – `POST /UnMappedDocument/search` returns up to 300 documents with `status = 0`.
-2. **Mark pending** – each document is set to `status = 1` (pending) before processing so it
-   is not picked up by a concurrent run.
-3. **Preview** – `POST /UnMappedDocument/{id}/preview` returns a temporary download URL.
-4. **Download** – the file is streamed into memory; filename and MIME type are derived from
-   the response headers (falling back to the URL path / `mimetypes`).
-5. **Junk check** – the SHA-256 of the file bytes (lowercase hex) is looked up as `_id` in the
-   Mongo collection `crm-doc-orgainzer-attachment_hashes` (`cts-database`). If the row has
-   `kind = junk` and `status = active`, the document is deleted with
-   `DELETE /UnMappedDocument/{id}` and never sent to CDS. `candidate` rows are not deleted. If the
-   Mongo lookup fails, the document is processed normally (nothing is deleted).
-6. **Classify** – the file is posted as multipart `file` to the CDS organizer endpoint with
-   HTTP Basic Auth. CDS returns `status`, `title`, `category_uuid`, `ProfileId`, and
-   `LiabilityId`.
-7. **Save** – when CDS returns HTTP 200, the normalized fields are written back via
-   `PUT /UnMappedDocument/{id}`.
-8. **Recover** – if CDS fails, the save fails, or the junk delete fails, the document's pending flag is cleared so it
-   returns to the unmapped queue for a future run.
-
-A short configurable sleep (`PER_DOC_SLEEP_SECS`, default `0.8s`) is applied between
-documents to avoid hammering the upstream services.
-
 ## Project structure
 
 ```
 crm-document-organizer/
 ├── src/
-│   ├── main.py                              # Organizer entry point (ORGANIZER_FLOW v2 / v1)
-│   ├── learn_main.py                        # Learn job entry point (--golden, --dry-run)
+│   ├── main.py                              # Only entry point; env JOB = organizer | learn | golden_check
+│   ├── learn_job.py                         # Learn job and golden check (called from main.py)
 │   ├── constant.py                          # GCP secret names + fixed URLs
 │   ├── doc_org_fields.py                    # Shared doc_org_* names (copy of cdszone2's module)
 │   ├── start_up.py                          # Loads secrets from GCP Secret Manager
 │   └── services/
 │       ├── __init__.py                      # Re-exports the public service classes
 │       ├── crm_service.py                   # SSICRMService – SSICRM REST client + payload mapping
-│       ├── cdszone_services.py              # CDSZone2Service – cdszone2 v1 + v2 client
-│       ├── crm_organizer_scheduler.py       # DocOrgFlow (v2) and DocumentProcessingFlow (v1)
-│       ├── doc_org_store.py                 # DocOrgStore – Mongo reads/writes, lease, lock, run rows
+│       ├── cdszone_services.py              # CDSZone2Service – cdszone2 organizer v2 client
+│       ├── crm_organizer_scheduler.py       # DocOrgFlow – sync pass + worker pass
+│       ├── doc_org_store.py                 # DocOrgStore – Mongo reads/writes, to-do list
 │       ├── doc_org_learn_service.py         # DocOrgLearnService – truth, labels, rules, golden check
-│       ├── junk_file_service.py             # Junk check (no AI) + v1 hash lookup
+│       ├── junk_file_service.py             # Junk check (no AI)
 │       └── gcloud_service.py                # GoogleCloudServices – Secret Manager client
 ├── tests/                                   # pytest (mongomock, HTTP faked)
 ├── Dockerfile
@@ -203,11 +208,9 @@ Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`:
 | Setting    | Value                                            |
 | ---------- | ------------------------------------------------ |
 | `SSICRM_URL` | `https://ssiapi.com/api`                       |
-| `CDS_URL`    | `https://api.cdszone2.com/api/organizer/process` (v1) |
 | `CDS_V2_URL` | `https://api.cdszone2.com/api/organizer/v2`      |
 | `MONGO_DB`   | `cts-database`                                   |
 | `DOC_ORG_PREFIX` | `crm-doc-organizer-`                                   |
-| `JUNK_HASH_COLLECTION` | `crm-doc-orgainzer-attachment_hashes` (v1 only) |
 
 ### Environment variables
 
@@ -215,11 +218,13 @@ Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`:
 | -------------------------------- | -------------------------------------------------------------- |
 | `GCP_PROJECT`                    | Project holding the secrets (`320354900727` = `polling-apps`); required |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Service account key path, local runs only                      |
-| `PER_DOC_SLEEP_SECS`             | Delay between documents (per worker in v2, per golden item in the learn job), default `0.8` seconds |
-| `ORGANIZER_FLOW`                 | `v2` (default) or `v1` (rollback to the old loop)              |
-| `RUN_MINUTES`                    | v2 time box for one run, default `4` (keeps a 5-minute schedule from overlapping) |
-| `SYNC_MAX_PAGES`                 | v2 Pass 1: pages of 300 per list per run, default `20`; paging resumes next run |
-| `FRESH_MINUTES`                  | v2: lease only files seen in the CRM queue this recently, default `60` |
+| `PER_DOC_SLEEP_SECS`             | Delay between documents (per worker in the organizer, per golden item in the learn job), default `0.8` seconds |
+| `RUN_MINUTES`                    | Time box for one run, default `10` |
+| `SYNC_MAX_PAGES`                 | Pass 1: pages of 100 unmapped documents (oldest first) per run, default `5` = at most 500 files; every run starts again from the first page |
+| `FRESH_MINUTES`                  | Take only files seen in the CRM queue this recently, default `60` |
+| `SSICRM_URL`, `CDS_V2_URL`, `MONGO_DB` | Override the `APP_SETTING` value (default: production), e.g. for staging |
+| `SSICRM_LOGIN_SECRET`, `CDS_LOGIN_SECRET`, `MONGO_URI_SECRET` | Override the Secret Manager name of each secret (default: the names above) |
+| `DEBUGPY`                        | `1`: `main.py` waits for a debugger on port `5679` before running |
 
 The service account `crm-document-organizer@polling-apps.iam.gserviceaccount.com` has
 `roles/secretmanager.secretAccessor` on all three secrets. Locally, use its key file
@@ -249,13 +254,33 @@ set GOOGLE_APPLICATION_CREDENTIALS=crm-document-organizer-gcp-secret.json
 
 # 3. Run the job
 python src/main.py                 # organizer
-python src/learn_main.py --dry-run # learn job, read-only
+# JOB=learn DRY_RUN=1 python src/main.py   # learn job, read-only (set JOB / DRY_RUN like above on Windows)
 ```
 
-v2 prints one JSON line per file and an `organizer_run_done` summary. v1 prints a per-document
-progress log and a JSON summary of every processed document.
+Every run first prints a `run_targets` line (GCP project, SSICRM / cdszone2 URLs, Mongo DB,
+secret names) so you can check where it reads and writes. The organizer prints one JSON line per file and an `organizer_run_done` summary.
 
-## Tests
+## Running against staging
+
+Unset values fall back to production, so set **all** of them. cdszone2 staging must use the same
+Mongo database as the organizer (it reads `settings` and writes the `ai` / `memory` fields there).
+
+```powershell
+$env:GCP_PROJECT = "<staging project>"            # or keep 320354900727 and override the secret names
+$env:GOOGLE_APPLICATION_CREDENTIALS = "crm-document-organizer-gcp-secret.json"
+$env:SSICRM_URL = "https://<ssicrm-staging>/api"
+$env:CDS_V2_URL = "https://<cdszone2-staging>/api/organizer/v2"
+$env:MONGO_DB   = "<staging db>"
+# $env:SSICRM_LOGIN_SECRET / CDS_LOGIN_SECRET / MONGO_URI_SECRET when staging secrets have other names
+$env:RUN_MINUTES = "2"; $env:SYNC_MAX_PAGES = "1"
+python src/main.py
+$env:JOB = "learn"; $env:DRY_RUN = "1"; python src/main.py
+$env:DRY_RUN = ""; python src/main.py
+$env:JOB = "golden_check"; python src/main.py
+```
+
+Stop on the first line if `run_targets` shows a production URL or database.
+
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
@@ -295,9 +320,10 @@ docker tag crm-document-organizer us-west2-docker.pkg.dev/polling-apps/core/crm-
 docker push us-west2-docker.pkg.dev/polling-apps/core/crm-document-organizer:latest
 ```
 
-Schedules for the same image: the organizer every 5 minutes (`python ./src/main.py`, the image
-default), the learn job nightly at 02:00 ET (`python ./src/learn_main.py`), and the golden check
-weekly (`python ./src/learn_main.py --golden`).
+Schedules for the same image: the organizer every 3 hours (`python ./src/main.py`, the image
+default, `JOB` unset or `organizer`, cron `0 */3 * * *`), the learn job every day at 12 AM PST
+(`JOB=learn`, cron `0 0 * * *` in time zone `America/Los_Angeles`), and the golden check weekly
+(`JOB=golden_check`). All three run the same command; only the `JOB` env var differs.
 
 Run the pushed image on a scheduler (e.g. Cloud Run Jobs) as the
 `crm-document-organizer@polling-apps.iam.gserviceaccount.com` service account. `GCP_PROJECT` is
@@ -307,6 +333,6 @@ set in the Dockerfile; no key file is needed there.
 
 `debugpy` is bundled and the container exposes port `5679`. To debug:
 
-1. Uncomment the `debugpy.listen(...)` / `wait_for_client()` lines in `src/main.py`.
+1. Set `DEBUGPY=1` in `docker-compose.yml` (without it the job runs straight away).
 2. Start the container (`docker-compose up --build`).
 3. Attach using the **"Python: Remote Attach"** configuration in `.vscode/launch.json`.

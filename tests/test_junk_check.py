@@ -2,7 +2,7 @@ import io
 
 from conftest import image_bytes, pdf_bytes
 from doc_org_fields import DEFAULT_SETTINGS
-from services.junk_file_service import check_email, check_file, get_file_info
+from services.junk_file_service import check_file, get_file_info
 
 LIMITS = DEFAULT_SETTINGS["junk"]
 ACTIVE_JUNK = {"target": {"type": "kind", "value": "junk"}, "status": "active"}
@@ -10,9 +10,9 @@ BUSY_HASH = {"target": {"type": "kind", "value": "unknown"}, "status": "candidat
              "seen": {"files": 40, "domain_count": 12}}
 
 
-def info_for(data: bytes, name: str, mime: str, is_only_file: bool = False) -> dict:
+def info_for(data: bytes, name: str, mime: str) -> dict:
     buf = io.BytesIO(data)
-    info = get_file_info(buf, name, mime, is_only_file)
+    info = get_file_info(buf, name, mime)
     assert buf.tell() == 0
     return info
 
@@ -27,11 +27,6 @@ def test_pdf_sent_as_octet_stream_is_still_a_document():
     info = info_for(pdf_bytes(), "statement.pdf", "application/octet-stream")
     assert info["mime"] == "application/pdf"
     assert check_file(info, ACTIVE_JUNK, LIMITS)["verdict"] == "needed"
-
-
-def test_only_file_of_email_is_never_junk():
-    info = info_for(image_bytes("PNG"), "image001.png", "image/png", is_only_file=True)
-    assert check_file(info, ACTIVE_JUNK, LIMITS) == {"verdict": "needed", "score": 0, "reasons": ["never_junk"]}
 
 
 def test_active_junk_hash_rule_gives_junk():
@@ -69,20 +64,7 @@ def test_domain_list_counts_when_domain_count_not_set_yet():
     assert check_file(info, rule, LIMITS)["verdict"] == "unsure"
 
 
-def test_ever_kept_by_human_is_needed():
-    info = info_for(image_bytes("GIF"), "image001.gif", "image/gif")
-    rule = {**ACTIVE_JUNK, **BUSY_HASH, "status": "active", "target": {"value": "junk"}, "ever_kept_by_human": True}
-    assert check_file(info, rule, LIMITS)["verdict"] == "needed"
-
-
 def test_big_photo_is_needed():
     info = info_for(image_bytes("JPEG", (1200, 900)), "IMG_2231.jpg", "image/jpeg")
     assert check_file(info, None, LIMITS)["verdict"] == "needed"
 
-
-def test_email_junk_needs_all_files_junk_and_marketing_rule():
-    counts = {"total": 2, "junk": 2, "needed": 0, "unsure": 0}
-    marketing = {"target": {"type": "email_type", "value": "Marketing"}, "status": "active"}
-    assert check_email(counts, marketing)["verdict"] == "junk"
-    assert check_email(counts, None)["verdict"] == "unsure"
-    assert check_email({**counts, "junk": 1, "needed": 1}, marketing)["verdict"] == "needed"

@@ -31,5 +31,5 @@ def register_startup_event():
     # CDS Zone 2 Basic Auth, format: user:password
     load_secret(GCP_SECRET.CDS_LOGIN, project_id)
 
-    # MongoDB connection string (attachment hash lookup)
+    # MongoDB connection string (work queue, rules, run rows)
     load_secret(GCP_SECRET.MONGO_URI, project_id)

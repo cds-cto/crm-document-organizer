@@ -26,6 +26,13 @@ JUNK, NEEDED, UNSURE = "junk", "needed", "unsure"
 AUTO, AUTO_SAMPLE, REVIEW = "auto", "auto_sample", "review"
 SAVE_ROUTES = {AUTO, AUTO_SAMPLE}
 
+# Only three rule ids exist, in both repos (cdszone2: RULE_KEY_TYPES / RULE_TARGET_TYPES / RULE_KINDS):
+#   file_hash:<sha256>:kind              target junk (unknown while it is a counter-only candidate)
+#   sender_domain:<domain>:category      target category UUID, a hint in the prompt only
+#   sender_domain:<domain>:email_type    target one email type, sets the email type
+# No file_hash -> category and no "needed" hash: two client files are almost never the same bytes.
+# No sender_email -> profile: cdszone2 looks the profile up live in SQL every time.
+
 # Rule status / owner
 CANDIDATE, ACTIVE, DISABLED = "candidate", "active", "disabled"
 BY_LEARNER, BY_HUMAN, BY_MIGRATION = "learner", "human", "migration"
@@ -41,8 +48,6 @@ DOC_MIMES = {
     "image/tif",
 }
 
-RUN_KEEP_DAYS = 90
-MAX_RUN_ERRORS = 50
 MAX_HISTORY = 3
 MAX_EXAMPLE_IDS = 5
 MAX_DOMAINS = 200
@@ -57,7 +62,9 @@ DEFAULT_SETTINGS = {
     "limits": {"auto_min": 0.90, "sample_min": 0.75, "sample_rate": 0.05},
     "junk": {"score_min": 6, "small_size": 30000, "small_side": 200, "domain_min": 10, "seen_min": 30},
     "learn": {"rule_right_min": 3, "domain_share_min": 0.9, "rule_wrong_max": 1,
-              "no_change_days": 7, "few_shot_k": 5, "lock_until": None},
+              "no_change_days": 7, "few_shot_k": 5,
+              # SSICRM users whose transfers are machine work (transferredByName, lower case), not human truth
+              "machine_users": ["doc organizer"]},
 }
 
 

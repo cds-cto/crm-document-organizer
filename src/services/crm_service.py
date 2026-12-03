@@ -1,13 +1,18 @@
 import os, io, json, mimetypes, requests
-from email.utils import parseaddr
 from urllib.parse import urlparse, unquote
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 from constant import APP_SETTING
 
 SSICRM_MAIN_URL = APP_SETTING.SSICRM_URL
-PAGE_SIZE = 300
+PAGE_SIZE = 100
 EMAIL_ORIGIN_TYPE = 4
+PENDING_TITLE = "Pending File"  # used only when the original title is unknown
+LEARN_PAGE_SIZE = 100
+# UnMappedDocument status values the learn job reads
+TRANSFERRED = 4  # a human (or the organizer) moved the file to a profile
+REMOVED = 6  # Retention: a human moved the file out of the queue (retentionBy is set)
 
 
 def first_value(row: Dict[str, Any], *names: str) -> Any:
@@ -16,23 +21,6 @@ def first_value(row: Dict[str, Any], *names: str) -> Any:
         if value not in (None, ""):
             return value
     return None
-
-
-def read_mail_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Map one UnMappedMail/search row to our names.
-    The SSICRM field names are not confirmed yet: fix them here only."""
-    name, address = parseaddr(str(first_value(row, "from", "sender", "senderEmail", "fromAddress", "fromEmail") or ""))
-    address = (address or "").strip().lower()
-    return {
-        "mail_id": first_value(row, "mailId", "id"),
-        "status": first_value(row, "status"),
-        "sender_email": address or None,
-        "sender_domain": address.rpartition("@")[2] if "@" in address else None,
-        "sender_name": first_value(row, "senderName", "fromName") or name or "",
-        "subject": first_value(row, "subject") or "",
-        "body": first_value(row, "body", "bodyText", "content") or "",
-        "received_at": first_value(row, "receivedDate", "receivedAt", "createdDate"),
-    }
 
 
 def read_document_row(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -47,6 +35,9 @@ def read_document_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "origin_type": origin_type,
         "mail_id": first_value(row, "originDocumentReferenceId") if origin_type == EMAIL_ORIGIN_TYPE else None,
         "name": first_value(row, "fileName", "name", "title") or "",
+        "title": first_value(row, "title"),
+        "profile_id": first_value(row, "profileId"),
+        "liability_id": first_value(row, "liabilityId"),
     }
 
 
@@ -57,12 +48,15 @@ def read_document_state(row: Dict[str, Any]) -> Dict[str, Any]:
         "liability_id": first_value(row, "liabilityId"),
         "category": first_value(row, "category", "categoryId"),
         "status": first_value(row, "status"),
+        "transferred_by": first_value(row, "transferredByName"),
     }
+
 
 class SSICRMService:
     """
     Encapsulates all interactions with SSICRM.
     """
+
     def __init__(self):
         self.r = requests.Session()
         self.token: Optional[str] = None
@@ -89,44 +83,44 @@ class SSICRMService:
         return copy
 
     # ------------------ Unmapped search ------------------
-    def search_page(self, path: str, start: int = 0, length: int = PAGE_SIZE) -> List[Dict[str, Any]]:
-        """One page of an SSICRM search with status = 0 (unmapped)."""
+    def post_search(self, path: str, columns: List[dict], order: List[dict], start: int, length: int) -> List[Dict[str, Any]]:
         self._require_auth()
         headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
-        url = f"{SSICRM_MAIN_URL}/{path}/search"
-        data = {
-            "start": start,
-            "length": length,
-            "columns": [
-                {"columnName": "status", "search": {"value": 0, "operator": 0}},
-            ]
-        }
-        res = self.r.post(url, json=data, headers=headers, timeout=60)
+        data = {"start": start, "length": length, "columns": columns, "order": order}
+        res = self.r.post(f"{SSICRM_MAIN_URL}/{path}/search", json=data, headers=headers, timeout=60)
         res.raise_for_status()
         payload = res.json()
         return (payload.get("data") or {}).get("data") or []
 
+    def search_page(self, path: str, id_key: str, start: int = 0, length: int = PAGE_SIZE) -> List[Dict[str, Any]]:
+        """One page of an SSICRM search with status = 0 (unmapped), oldest first
+        (createdAt, then id_key) so start/length paging does not skip or repeat rows."""
+        columns = [{"columnName": "status", "search": {"value": 0, "operator": 0}}]
+        order = [{"columnName": "createdAt", "direction": "asc"}, {"columnName": id_key, "direction": "asc"}]
+        return self.post_search(path, columns, order, start, min(length, PAGE_SIZE))
+
+    def search_documents_by_status(self, status: int, start_at: datetime, end_at: datetime, limit: int, date_column: str = "createdAt") -> List[Dict[str, Any]]:
+        """At most `limit` UnMappedDocument rows with this status whose `date_column` (createdAt,
+        transferredAt or retentionAt) is between start_at and end_at. The CRM ignores an unknown
+        column name and returns every row, so pass only real column names.
+        Oldest first, so rows that arrive while paging land at the end instead of shifting pages."""
+
+        def to_text(value: datetime) -> str:
+            return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+        columns = [{"columnName": "status", "search": {"value": str(status), "operator": 2}}, {"columnName": date_column, "search": {"value": f"{to_text(start_at)}|{to_text(end_at)}", "operator": 4}}]
+        order = [{"columnName": "createdAt", "direction": "asc"}, {"columnName": "documentId", "direction": "asc"}]
+        rows: List[Dict[str, Any]] = []
+        while len(rows) < limit:
+            length = min(LEARN_PAGE_SIZE, limit - len(rows))
+            batch = self.post_search("UnMappedDocument", columns, order, len(rows), length)
+            rows.extend(batch)
+            if len(batch) < length:
+                break
+        return rows
+
     def search_unmapped_documents(self, start: int = 0, length: int = PAGE_SIZE) -> List[Dict[str, Any]]:
-        return self.search_page("UnMappedDocument", start, length)
-
-    def search_unmapped_emails(self, start: int = 0, length: int = PAGE_SIZE) -> List[Dict[str, Any]]:
-        return self.search_page("UnMappedMail", start, length)
-
-    # ------------------ Document state (learn job) ------------------
-    def get_document_state(self, document_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
-        """Current CRM fields per document id. Ids the API no longer knows (404) are left out."""
-        self._require_auth()
-        headers = {"authorization": f"Bearer {self.token}"}
-        out: Dict[str, Dict[str, Any]] = {}
-        for document_id in document_ids:
-            res = self.r.get(f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}", headers=headers, timeout=60)
-            if res.status_code == 404:
-                continue
-            res.raise_for_status()
-            row = (res.json() or {}).get("data")
-            if isinstance(row, dict):
-                out[document_id] = read_document_state(row)
-        return out
+        return self.search_page("UnMappedDocument", "documentId", start, length)
 
     # ------------------ Preview URL ------------------
     def preview_document(self, document_id: str) -> Optional[str]:
@@ -149,21 +143,23 @@ class SSICRMService:
         title: str,
         category: str,
         status: int,
+        description: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Updates unmapped document fields in SSICRM.
         'category' should be the UUID returned by CDS (category_uuid) if SSICRM expects UUID.
+        'description' is the text the AI returns for the file.
         """
         self._require_auth()
         headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
-        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}" 
+        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}"
         data = {
             "documentId": document_id,
             "profileId": profile_id,
             "liabilityId": liability_id,
             "title": title,
             "category": category,
-            "description": "",
+            "description": str(description or "").strip(),
             "status": status,
         }
         res = self.r.put(url, json=data, headers=headers, timeout=60)
@@ -172,50 +168,31 @@ class SSICRMService:
             return None
         return res.json()
 
-    def set_pending(
-        self,
-        document_id: str,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Updates unmapped document fields in SSICRM.
-        'category' should be the UUID returned by CDS (category_uuid) if SSICRM expects UUID.
-        """
-        self._require_auth()
-        headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
-        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}"  # ensure /save
-        data = {
-            "documentId": document_id,
-            "profileId": None,
-            "liabilityId": None,
-            "title": "Pending File",
-            "category": None,
-            "description": None,
-            "status": 1,
-        }
-        res = self.r.put(url, json=data, headers=headers, timeout=60)
-        if res.status_code != 200:
-            print(f"Failed to save changes for document {document_id}. Status code: {res.status_code}")
-            return None
-        return res.json()
-    
-    def clear_pending(self, document_id: str) -> Optional[Dict[str, Any]]:
+    def set_pending(self, document_id: str, title: Optional[str] = None, profile_id: Optional[str] = None, liability_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Marks an unmapped document as being worked on (status 1).
+        The CRM PUT overwrites every field, so pass the file's own title, profile and liability to keep them."""
+        return self._put_unmapped_status(document_id, 1, title, None, profile_id, liability_id)
+
+    def clear_pending(self, document_id: str, title: Optional[str] = None, profile_id: Optional[str] = None, liability_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Puts an unmapped document back in the queue (status 0) with its own title, profile and liability."""
+        return self._put_unmapped_status(document_id, 0, title, "", profile_id, liability_id)
+
+    def _put_unmapped_status(self, document_id: str, status: int, title: Optional[str], description: Optional[str], profile_id: Optional[str] = None, liability_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         self._require_auth()
         headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
         url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}"
-
         data = {
             "documentId": document_id,
-            "profileId": None,
-            "liabilityId": None,
-            "title": "Pending File",
+            "profileId": profile_id,
+            "liabilityId": liability_id,
+            "title": (title or "").strip() or PENDING_TITLE,
             "category": None,
-            "description": "",
-            "status": 0,
+            "description": description,
+            "status": status,
         }
-
         res = self.r.put(url, json=data, headers=headers, timeout=60)
         if res.status_code != 200:
-            print(f"Failed to clear pending for document {document_id}. Status code: {res.status_code}; Body: {res.text[:400]}")
+            print(f"Failed to set status {status} for document {document_id}. " f"Status code: {res.status_code}; Body: {res.text[:400]}")
             return None
         return res.json()
 
@@ -258,4 +235,3 @@ class SSICRMService:
     def _require_auth(self):
         if not self.token:
             raise RuntimeError("Not authenticated to SSICRM. Call login() first.")
-

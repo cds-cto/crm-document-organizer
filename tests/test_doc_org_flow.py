@@ -1,4 +1,5 @@
 import io
+import json
 
 import pytest
 
@@ -7,9 +8,6 @@ from services.cdszone_services import CDSZone2Service
 from services.crm_organizer_scheduler import DocOrgFlow
 from services.crm_service import PAGE_SIZE
 
-MAIL = {"mailId": "m1", "from": "news@shop.com", "subject": "Deals", "body": "hi", "status": 0}
-
-
 class FakeSession:
     def close(self):
         pass
@@ -17,30 +15,37 @@ class FakeSession:
 
 class FakeCrm:
     """Stands in for SSICRMService; records every write call."""
-    def __init__(self, files, mails=(MAIL,)):
+    def __init__(self, files, profiles=None):
         self.files = files                       # {doc_id: (name, mime, bytes)}
-        self.mails = list(mails)
+        self.profiles = profiles or {}           # {doc_id: (profileId, liabilityId)} already on the CRM row
+        self.saved = {}
+        self.pending_profiles = []
+        self.titles_on_row = {}                  # {doc_id: CRM title}; the stored file name is a storage hash
         self.calls = []
+        self.titles = []
         self.save_ok = True
         self.r = FakeSession()
 
     def make_worker_copy(self):
         return self
 
-    def search_unmapped_emails(self, start=0, length=PAGE_SIZE):
-        return self.mails[start:start + length]
-
     def search_unmapped_documents(self, start=0, length=PAGE_SIZE):
         rows = [{"documentId": d, "originDocumentReferenceType": 4, "originDocumentReferenceId": "m1",
-                 "status": 0, "fileName": name} for d, (name, _, _) in self.files.items()]
+                 "status": 0, "fileName": name, "title": self.titles_on_row.get(d),
+                 "profileId": self.profiles.get(d, (None, None))[0],
+                 "liabilityId": self.profiles.get(d, (None, None))[1]} for d, (name, _, _) in self.files.items()]
         return rows[start:start + length]
 
-    def set_pending(self, doc_id):
+    def set_pending(self, doc_id, title=None, profile_id=None, liability_id=None):
         self.calls.append(("set_pending", doc_id))
+        self.pending_profiles.append(("set_pending", doc_id, profile_id, liability_id))
+        self.titles.append(("set_pending", doc_id, title))
         return {}
 
-    def clear_pending(self, doc_id):
+    def clear_pending(self, doc_id, title=None, profile_id=None, liability_id=None):
         self.calls.append(("clear_pending", doc_id))
+        self.pending_profiles.append(("clear_pending", doc_id, profile_id, liability_id))
+        self.titles.append(("clear_pending", doc_id, title))
         return {}
 
     def preview_document(self, doc_id):
@@ -57,6 +62,7 @@ class FakeCrm:
 
     def save_changes(self, document_id, **kwargs):
         self.calls.append(("save", document_id))
+        self.saved[document_id] = kwargs
         return {} if self.save_ok else None
 
     def did(self, action, doc_id):
@@ -64,27 +70,27 @@ class FakeCrm:
 
 
 class FakeCds:
-    normalize_v2_payload = CDSZone2Service.normalize_v2_payload
-    normalize_payload = staticmethod(CDSZone2Service.normalize_payload)
+    normalize_v2_payload = staticmethod(CDSZone2Service.normalize_v2_payload)
 
-    def __init__(self, route="auto", status=200):
+    def __init__(self, route="auto", status=200, profile="p1", liability="l1"):
         self.route = route
         self.status = status
+        self.profile = profile
+        self.liability = liability
         self.file_calls = []
-        self.email_calls = []
+        self.profile_hints = {}
+        self.mail_hints = {}
         self.http = FakeSession()
 
     def make_worker_copy(self):
         return self
 
-    def classify_email(self, mail_id):
-        self.email_calls.append(mail_id)
-        return 200, {}
-
-    def classify_file(self, file_buf, filename, mime_type, file_id, mail_id=None):
+    def classify_file(self, file_buf, filename, mime_type, file_id, mail_id=None, profile_id=None):
         self.file_calls.append(file_id)
-        return self.status, {"status": 2, "title": "Offer", "category_uuid": "c1", "ProfileId": "p1",
-                             "LiabilityId": "l1", "confidence": 0.95, "route": self.route.upper(),
+        self.profile_hints[file_id] = profile_id
+        self.mail_hints[file_id] = mail_id
+        return self.status, {"status": 2, "title": "Offer", "category_uuid": "c1", "ProfileId": self.profile,
+                             "LiabilityId": self.liability, "confidence": 0.95, "route": self.route.upper(),
                              "decision_by": "ai"}
 
 
@@ -117,9 +123,11 @@ def test_shadow_run_records_junk_deletes_nothing_and_saves_needed(store, files):
 
     assert not any(call[0] == "delete" for call in crm.calls)
     assert crm.did("clear_pending", "pixel")
+    assert ("set_pending", "pixel", "image001.gif") in crm.titles
+    assert ("clear_pending", "pixel", "image001.gif") in crm.titles   # original title comes back
     assert crm.did("save", "offer") and not crm.did("clear_pending", "offer")
     assert cds.file_calls == ["offer"]                       # junk never reaches cdszone2
-    assert cds.email_calls == ["m1"]
+    assert cds.mail_hints == {"offer": "m1"}                 # mail_id still goes to cdszone2 (SQL sender lookup)
 
     pixel = store.files.find_one({"_id": "pixel"})
     assert pixel["stage"] == "junk_removed"
@@ -128,14 +136,27 @@ def test_shadow_run_records_junk_deletes_nothing_and_saves_needed(store, files):
     assert "sha256" in pixel["file"] and "bytes" not in str(pixel["file"].keys())
     offer = store.files.find_one({"_id": "offer"})
     assert offer["stage"] == "saved" and offer["crm_write"]["action"] == "saved"
+    assert offer["mail_id"] == "m1"
 
-    email = store.emails.find_one({"_id": "m1"})
-    assert email["file_count"] == {"total": 2, "junk": 1, "needed": 1, "unsure": 0, "done": 2}
-    assert email["check"]["verdict"] in {"needed", "unsure"}
-    run = store.last_run("organizer")
-    assert run["counts"]["junk"] == 1 and run["counts"]["needed"] == 1
-    assert run["sync"]["files"] == {"next_start": 0, "pages": 1}
+    assert summary["counts"]["junk"] == 1 and summary["counts"]["needed"] == 1
+    assert summary["sync"]["files"] == {"pages": 1}
     assert summary["mode"] == "shadow"
+
+
+def test_next_run_logs_why_finished_files_are_skipped(store, files, capsys):
+    mark_hash_junk(store, files["pixel"][2])
+    flow, crm, cds = make_flow(store, files)
+    first = flow.run_once()
+    first_logs = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")]
+    assert {x["file_id"]: x["skip_reason"] for x in first_logs if "skip_reason" in x} == {"pixel": "junk", "offer": None}
+    assert "skipped_junk" not in first["counts"]
+
+    second = flow.run_once()
+    skipped = {x["file_id"]: x["reason"] for x in map(json.loads, capsys.readouterr().out.splitlines())
+               if x.get("event") == "file_skipped"}
+    assert skipped == {"pixel": "junk", "offer": "already_done"}
+    assert second["counts"]["skipped_junk"] == 1 and second["counts"]["skipped_already_done"] == 1
+    assert cds.file_calls == ["offer"]                       # nothing worked again
 
 
 def test_live_run_deletes_junk_only_when_switch_is_on(store, files):
@@ -154,10 +175,12 @@ def test_live_review_route_leaves_document_in_queue(store, files):
     assert store.files.find_one({"_id": "offer"})["stage"] == "needs_review"
 
 
-def test_shadow_review_route_still_saves_like_today(store, files):
+def test_shadow_review_route_leaves_document_in_queue(store, files):
     flow, crm, _ = make_flow(store, {"offer": files["offer"]}, route="review", mode="shadow")
     flow.run_once()
-    assert crm.did("save", "offer")
+    assert not crm.did("save", "offer")
+    assert crm.did("clear_pending", "offer")
+    assert store.files.find_one({"_id": "offer"})["stage"] == "needs_review"
 
 
 def test_failed_save_marks_failed_and_clears_pending(store, files):
@@ -168,6 +191,41 @@ def test_failed_save_marks_failed_and_clears_pending(store, files):
     assert row["stage"] == "failed"
     assert "save_changes failed" in row["last_error"]
     assert crm.did("clear_pending", "offer")
+
+
+def test_failed_file_is_tried_once_per_run_and_again_next_run(store, files):
+    flow, crm, _ = make_flow(store, {"offer": files["offer"]})
+    crm.save_ok = False
+    flow.run_once()
+    assert crm.calls.count(("set_pending", "offer")) == 1
+    flow.run_once()
+    assert crm.calls.count(("set_pending", "offer")) == 2
+    assert store.files.find_one({"_id": "offer"})["attempts"] == 2
+
+
+@pytest.mark.parametrize("status, payload, reason", [
+    (422, {"status": "error", "reason": "pdf_password_protected"}, "pdf_password_protected"),
+    (413, {"detail": "Request Entity Too Large"}, "http 413"),
+])
+def test_file_cdszone2_cannot_take_is_never_tried_again(store, files, status, payload, reason):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    cds.classify_file = lambda *a, **k: (status, payload)
+    summary = flow.run_once()
+    row = store.files.find_one({"_id": "offer"})
+    assert row["stage"] == "failed" and row["attempts"] == 5
+    assert reason in row["last_error"]
+    assert crm.did("clear_pending", "offer")                 # stays in the CRM queue for a human
+    assert summary["counts"]["bad_file"] == 1 and "failed" not in summary["counts"]
+
+    flow.run_once()
+    assert crm.calls.count(("set_pending", "offer")) == 1    # next run does not take it again
+
+
+def test_workers_split_files_and_handle_each_once(store, files):
+    many = {f"doc{i}": files["offer"] for i in range(5)}
+    flow, crm, cds = make_flow(store, many, workers=3)
+    flow.run_once()
+    assert sorted(cds.file_calls) == sorted(many)
 
 
 def test_failure_message_hides_signed_url(store, files):
@@ -182,25 +240,127 @@ def test_failure_message_hides_signed_url(store, files):
     assert "sig=secret" not in row["last_error"] and "<url>" in row["last_error"]
 
 
-def test_sync_pages_and_resumes(store):
+def test_sync_reads_from_first_page_every_run(store):
     files = {f"d{i}": ("a.pdf", "application/pdf", b"%PDF") for i in range(PAGE_SIZE + 5)}
     flow, crm, _ = make_flow(store, files)
     flow.sync_max_pages = 1
     flow.run_workers = lambda *args: None
+    assert flow.run_once()["sync"]["files"] == {"pages": 1}
     flow.run_once()
-    assert store.last_sync()["files"] == {"next_start": PAGE_SIZE, "pages": 1}
-    flow.run_once()
-    assert store.last_sync()["files"] == {"next_start": 0, "pages": 1}
-    assert store.files.count_documents({}) == PAGE_SIZE + 5
+    assert store.files.count_documents({}) == PAGE_SIZE   # second run read page 1 again, not page 2
+    assert store.system.count_documents({}) == 1          # settings only
 
 
-def test_missing_mail_endpoint_does_not_stop_file_sync(store, files):
+def test_crm_profile_is_sent_as_hint_and_kept_when_ai_finds_none(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.profiles = {"offer": ("P9", "L9")}
+    cds.profile, cds.liability = None, None
+    flow.run_once()
+
+    assert cds.profile_hints == {"offer": "p9"}
+    assert ("set_pending", "offer", "p9", "l9") in crm.pending_profiles   # pending does not wipe the profile
+    assert crm.saved["offer"]["profile_id"] == "p9" and crm.saved["offer"]["liability_id"] == "l9"
+    assert store.files.find_one({"_id": "offer"})["crm"]["profile_id"] == "p9"
+
+
+def test_ai_profile_wins_and_crm_liability_is_dropped_when_profile_changes(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.profiles = {"offer": ("P9", "L9")}
+    cds.profile, cds.liability = "p1", None
+    flow.run_once()
+
+    assert crm.saved["offer"]["profile_id"] == "p1" and crm.saved["offer"]["liability_id"] is None
+
+
+def test_failed_file_goes_back_with_its_crm_profile(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.profiles = {"offer": ("P9", None)}
+    crm.save_ok = False
+    flow.run_once()
+
+    assert ("clear_pending", "offer", "p9", None) in crm.pending_profiles
+
+
+def test_crm_title_goes_back_on_pending_clear_and_save(store, files):
+    flow, crm, cds = make_flow(store, {"pixel": files["pixel"], "offer": files["offer"]})
+    mark_hash_junk(store, files["pixel"][2])
+    crm.titles_on_row = {"pixel": "Signature.gif", "offer": "Bank Statement.pdf"}
+    crm.files = {"pixel": ("3b72f63e.gif",) + files["pixel"][1:], "offer": ("2a1f55be.pdf",) + files["offer"][1:]}
+    flow.run_once()
+
+    assert ("set_pending", "pixel", "Signature.gif") in crm.titles
+    assert ("clear_pending", "pixel", "Signature.gif") in crm.titles
+    assert ("set_pending", "offer", "Bank Statement.pdf") in crm.titles
+    assert store.files.find_one({"_id": "offer"})["crm"]["title"] == "Bank Statement.pdf"
+
+
+def test_save_without_ai_title_keeps_crm_title(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.titles_on_row = {"offer": "Bank Statement.pdf"}
+    real_classify = cds.classify_file
+
+    def classify_without_title(*args, **kwargs):
+        status, payload = real_classify(*args, **kwargs)
+        return status, {**payload, "title": ""}
+
+    cds.classify_file = classify_without_title
+    flow.run_once()
+    assert crm.saved["offer"]["title"] == "Bank Statement.pdf"
+
+
+def test_save_sends_description_short_from_mongo(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    real_classify = cds.classify_file
+
+    def classify_and_write_ai(*args, **kwargs):
+        # cdszone2 writes its AI result on the file in Mongo; the response itself has no description
+        store.files.update_one({"_id": "offer"}, {"$set": {"ai.description_short": "Offer letter from bank"}})
+        return real_classify(*args, **kwargs)
+
+    cds.classify_file = classify_and_write_ai
+    flow.run_once()
+    assert crm.saved["offer"]["description"] == "Offer letter from bank"
+
+
+def test_save_without_ai_description_in_mongo_sends_none(store, files):
     flow, crm, _ = make_flow(store, {"offer": files["offer"]})
-
-    def no_mail_api(start=0, length=PAGE_SIZE):
-        raise RuntimeError("404 Not Found")
-
-    crm.search_unmapped_emails = no_mail_api
     flow.run_once()
-    assert store.files.find_one({"_id": "offer"})["stage"] == "saved"
-    assert any(e["id"] == "sync:emails" for e in store.last_run("organizer")["errors"])
+    assert crm.saved["offer"]["description"] is None
+
+
+def test_save_changes_puts_description_in_payload():
+    from services import crm_service
+    sent = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {}
+
+    crm = crm_service.SSICRMService()
+    crm.token = "t"
+    crm._require_auth = lambda: None
+    crm.r.put = lambda url, json, headers, timeout: sent.append(json) or FakeResponse()
+    crm.save_changes("d1", "p1", None, "Offer", "c1", 2, description="  Offer letter  ")
+    crm.save_changes("d2", "p1", None, "Offer", "c1", 2)
+    assert sent[0]["description"] == "Offer letter"
+    assert sent[1]["description"] == ""
+
+
+def test_unmapped_search_asks_status_0_oldest_first_and_caps_page(monkeypatch):
+    from services import crm_service
+    calls = []
+    crm = crm_service.SSICRMService()
+    crm.post_search = lambda path, columns, order, start, length: calls.append((path, columns, order, start, length)) or []
+    crm.search_unmapped_documents(start=200, length=1000)
+    assert calls == [("UnMappedDocument", [{"columnName": "status", "search": {"value": 0, "operator": 0}}],
+                      [{"columnName": "createdAt", "direction": "asc"}, {"columnName": "documentId", "direction": "asc"}],
+                      200, PAGE_SIZE)]
+
+
+def test_sync_reads_at_most_500_files_per_run_by_default(store, monkeypatch):
+    monkeypatch.delenv("SYNC_MAX_PAGES", raising=False)
+    flow, crm, _ = make_flow(store, {})
+    flow = type(flow)(crm, flow.cds, store, run_minutes=1, fresh_minutes=60, per_doc_sleep_secs=0)
+    assert PAGE_SIZE == 100 and flow.sync_max_pages * PAGE_SIZE == 500

@@ -1,30 +1,46 @@
+import json
 import os
-import subprocess
-import sys
 from datetime import timedelta
 
 import pytest
 
 from doc_org_fields import DEFAULT_SETTINGS
-from learn_main import parse_args, run_job
+from learn_job import run_golden_check, run_learn
+from main import main
 from services.doc_org_store import now_utc
-from services.junk_file_service import check_file
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SHA = "f" * 64
 
 
 class FakeCrm:
-    def __init__(self, state=None, broken=False):
-        self.state = state or {}             # {doc_id: dict(profile_id, liability_id, category, status)}
+    """state: {doc_id: search row} with CRM field names; removed: doc ids with status 6 (Retention).
+    Both are found by every date column. late_state / late_removed were created before the window,
+    so only the action date column (transferredAt / retentionAt) finds them."""
+
+    def __init__(self, state=None, removed=(), broken=False, late_state=None, late_removed=()):
+        self.state = state or {}
+        self.removed = list(removed)
+        self.late_state = late_state or {}
+        self.late_removed = list(late_removed)
         self.broken = broken
         self.asked = []
+        self.columns = []
+        self.windows = []
+        self.limits = []
 
-    def get_document_state(self, ids):
-        self.asked.extend(ids)
+    def search_documents_by_status(self, status, start_at, end_at, limit, date_column="createdAt"):
+        self.asked.append(status)
+        self.columns.append((status, date_column))
+        self.limits.append(limit)
+        self.windows.append((start_at, end_at))
         if self.broken:
             raise RuntimeError("ssicrm down")
-        return {i: self.state[i] for i in ids if i in self.state}
+        late = date_column != "createdAt"
+        if status == 4:
+            state = {**self.state, **(self.late_state if late else {})}
+            return [{"documentId": doc_id.upper(), **row} for doc_id, row in state.items()]
+        removed = self.removed + (self.late_removed if late else [])
+        return [{"documentId": doc_id.upper(), "status": 6} for doc_id in removed]
 
 
 class FakeCds:
@@ -35,31 +51,52 @@ class FakeCds:
         return 200, {"category_uuid": self.answers[file_id], "prompt_version": "cat-v2", "rule_version": 3}
 
 
-def add_file(store, file_id, sender="a@law.com", ai_profile=None, ai_category="c1", done_days_ago=1,
-             sha=None, mime="application/pdf", verdict="needed"):
-    now = now_utc()
-    store.files.insert_one({
-        "_id": file_id, "mail_id": "m1", "stage": "saved",
-        "keys": {"sender_email": sender, "sender_domain": sender.split("@")[1]},
-        "file": {"name": f"{file_id}.pdf", "mime": mime, "sha256": sha or file_id},
-        "check": {"verdict": verdict},
-        "ai": {"profile_id": ai_profile, "liability_id": "l1", "category_uuid": ai_category,
-               "done_at": now - timedelta(days=done_days_ago)},
-        "next_check_at": now - timedelta(hours=1)})
+def add_file(store, file_id, sender="a@law.com", ai_profile=None, ai_category="c1", sha=None, mime="application/pdf", verdict="needed", action="saved"):
+    store.files.insert_one(
+        {
+            "_id": file_id,
+            "mail_id": "m1",
+            "stage": "saved" if action == "saved" else "needs_review",
+            "keys": {"sender_email": sender, "sender_domain": sender.split("@")[1]},
+            "file": {"name": f"{file_id}.pdf", "mime": mime, "sha256": sha or file_id},
+            "check": {"verdict": verdict},
+            "crm_write": {"action": action, "ok": True},
+            "ai": {"profile_id": ai_profile, "liability_id": "l1", "category_uuid": ai_category, "done_at": now_utc() - timedelta(days=1)},
+        }
+    )
 
 
-def crm_row(profile, category="c1", status=2):
-    return {"profile_id": profile, "liability_id": "l1", "category": category, "status": status}
+def crm_row(profile, category="c1"):
+    return {"profileId": profile, "liabilityId": "l1", "category": category, "status": 4}
+
+
+def hash_rule(store, rule_id, file_ids, **fields):
+    row = {
+        "_id": rule_id,
+        "key_type": "file_hash",
+        "key_value": rule_id.split(":")[1],
+        "status": "candidate",
+        "set_by": "learner",
+        "target": {"type": "kind", "value": "unknown"},
+        "seen": {"files": 1, "example_file_ids": list(file_ids)},
+        **fields,
+    }
+    store.rules.insert_one(row)
+    return row
 
 
 def run(store, crm=None, cds=None, *flags):
     store.get_settings()
-    return run_job(parse_args(list(flags)), store, crm or FakeCrm(), cds)
+    job = run_golden_check if "--golden" in flags else run_learn
+    return job(store, crm or FakeCrm(), cds, dry_run="--dry-run" in flags)
+
+
+def last_event(capsys) -> dict:
+    return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
 
 
 def snapshot(store):
-    return {name: sorted(getattr(store, name).find(), key=lambda d: str(d["_id"]))
-            for name in ("emails", "files", "rules", "system")}
+    return {name: sorted(getattr(store, name).find(), key=lambda d: str(d["_id"])) for name in ("files", "rules", "system")}
 
 
 @pytest.fixture
@@ -71,49 +108,29 @@ def three_rights(store):
     return FakeCrm(state)
 
 
-def test_sender_with_three_strong_rights_gets_active_rule(store, three_rights):
+def test_three_strong_rights_make_a_domain_rule_but_never_a_profile_rule(store, three_rights, capsys):
     assert run(store, three_rights) == 0
-    rule = store.rules.find_one({"_id": "sender_email:a@law.com:profile"})
-    assert rule["status"] == "active"
-    assert rule["target"] == {"type": "profile", "value": "p1"}
-    assert rule["set_by"] == "learner"
-    assert rule["stats"]["right"] == 3
-    assert 0 < rule["version"] <= store.read_settings()["rule_version"]
+    assert store.rules.find_one({"_id": "sender_email:a@law.com:profile"}) is None
+    assert store.rules.count_documents({"key_type": "file_hash"}) == 0
     domain_rule = store.rules.find_one({"_id": "sender_domain:law.com:category"})
     assert domain_rule["status"] == "active" and domain_rule["target"]["value"] == "c1"
+    assert domain_rule["set_by"] == "learner"
+    assert domain_rule["stats"]["right"] == 3
+    assert 0 < domain_rule["version"] <= store.read_settings()["rule_version"]
 
     f0 = store.files.find_one({"_id": "f0"})
     assert f0["truth"]["strength"] == "strong" and f0["truth"]["verdict"] == "wrong_profile"
-    assert "next_check_at" not in f0
+    assert f0["truth"]["source"] == "crm_transferred"
     assert f0["memory"] == {"label": {"category_uuid": "c1"}, "strength": "strong"}
-    run_row = store.last_run("learn")
-    assert run_row["counts"]["truth_added"] == 3 and run_row["counts"]["rules_promoted"] >= 1
-    assert store.read_settings()["learn"]["lock_until"] is None
-
-
-def test_sender_with_two_profiles_gets_no_rule(store):
-    state = {}
-    for n, profile in enumerate(["P1", "P1", "P2", "P2"]):
-        add_file(store, f"f{n}", ai_profile="wrong-p")
-        state[f"f{n}"] = crm_row(profile)
-    assert run(store, FakeCrm(state)) == 0
-    assert store.rules.find_one({"_id": "sender_email:a@law.com:profile"}) is None
-
-
-def test_two_profiles_disable_an_old_learner_rule(store):
-    store.rules.insert_one({"_id": "sender_email:a@law.com:profile", "status": "active", "set_by": "learner",
-                            "target": {"type": "profile", "value": "p1"}})
-    state = {}
-    for n, profile in enumerate(["P1", "P2"]):
-        add_file(store, f"f{n}", ai_profile="wrong-p")
-        state[f"f{n}"] = crm_row(profile)
-    run(store, FakeCrm(state))
-    assert store.rules.find_one({"_id": "sender_email:a@law.com:profile"})["status"] == "disabled"
+    event = last_event(capsys)
+    assert event["counts"]["truth_added"] == 3 and event["counts"]["rules_promoted"] >= 1
+    assert three_rights.columns == [(4, "createdAt"), (4, "transferredAt"), (6, "createdAt"), (6, "retentionAt")]
+    start_at, end_at = three_rights.windows[0]
+    assert timedelta(days=3) - timedelta(minutes=1) < end_at - start_at <= timedelta(days=3)
 
 
 def test_human_rule_is_never_changed(store, three_rights):
-    human = {"_id": "sender_email:a@law.com:profile", "key_type": "sender_email", "key_value": "a@law.com",
-             "status": "disabled", "set_by": "human", "target": {"type": "profile", "value": "p9"}}
+    human = {"_id": "sender_email:a@law.com:profile", "key_type": "sender_email", "key_value": "a@law.com", "status": "disabled", "set_by": "human", "target": {"type": "profile", "value": "p9"}}
     store.rules.insert_one(dict(human))
     run(store, three_rights)
     assert store.rules.find_one({"_id": human["_id"]}) == human
@@ -121,57 +138,93 @@ def test_human_rule_is_never_changed(store, three_rights):
 
 def test_human_rule_wins_a_race_with_the_learner(store):
     """A human writes the rule after the learner read it: the guarded upsert must not overwrite it."""
-    human = {"_id": "sender_email:b@law.com:profile", "set_by": "human", "status": "disabled",
-             "target": {"type": "profile", "value": "p9"}}
+    human = {"_id": "sender_email:b@law.com:profile", "set_by": "human", "status": "disabled", "target": {"type": "profile", "value": "p9"}}
     store.rules.insert_one(dict(human))
     ok = store.upsert_rule(human["_id"], "sender_email", "b@law.com", "profile", "p1", "active", {}, 1)
     assert ok is False
     assert store.rules.find_one({"_id": human["_id"]}) == human
 
 
-def test_hash_kept_by_human_is_never_junk(store):
-    rule_id = f"file_hash:{SHA}:kind"
-    store.rules.insert_one({"_id": rule_id, "key_type": "file_hash", "key_value": SHA, "status": "active",
-                            "set_by": "learner", "target": {"type": "kind", "value": "junk"},
-                            "seen": {"files": 50, "domain_count": 20}})
-    add_file(store, "f1", ai_profile=None, sha=SHA, mime="image/png")
-    assert run(store, FakeCrm({"f1": crm_row("P1")})) == 0
-
-    rule = store.rules.find_one({"_id": rule_id})
-    assert rule["ever_kept_by_human"] is True
-    assert rule["target"]["value"] == "needed" and rule["status"] == "active"
-    assert rule["seen"]["files"] == 50
-    info = {"mime": "image/png", "is_only_file": False, "size": 10, "width": 1, "height": 1, "name_is_auto": True}
-    assert check_file(info, rule, DEFAULT_SETTINGS["junk"])["verdict"] == "needed"
-
-
 def test_busy_unsure_hash_becomes_junk_candidate_only(store):
     rule_id = f"file_hash:{SHA}:kind"
-    store.rules.insert_one({"_id": rule_id, "key_type": "file_hash", "key_value": SHA, "status": "candidate",
-                            "set_by": "learner", "target": {"type": "kind", "value": "unknown"},
-                            "seen": {"files": 40, "domains": [f"d{i}.com" for i in range(12)]}})
+    store.rules.insert_one(
+        {
+            "_id": rule_id,
+            "key_type": "file_hash",
+            "key_value": SHA,
+            "status": "candidate",
+            "set_by": "learner",
+            "target": {"type": "kind", "value": "unknown"},
+            "seen": {"files": 40, "domains": [f"d{i}.com" for i in range(12)]},
+        }
+    )
     for n in range(3):
-        store.files.insert_one({"_id": f"g{n}", "file": {"sha256": SHA, "mime": "image/gif"},
-                                "check": {"verdict": "unsure"}})
+        store.files.insert_one({"_id": f"g{n}", "file": {"sha256": SHA, "mime": "image/gif"}, "check": {"verdict": "unsure"}})
     run(store)
     rule = store.rules.find_one({"_id": rule_id})
     assert rule["target"]["value"] == "junk" and rule["status"] == "candidate"
     assert rule["seen"]["domain_count"] == 12
 
 
-def test_unchanged_old_file_gets_weak_truth_and_open_file_waits(store):
-    add_file(store, "old", ai_profile="p1", done_days_ago=10)
-    add_file(store, "open", ai_profile="p1", done_days_ago=10)
-    crm = FakeCrm({"old": crm_row("P1"), "open": crm_row(None, None, status=0)})
+def test_same_answer_is_weak_only_when_the_organizer_saved_it(store, capsys):
+    add_file(store, "auto", ai_profile="p1")  # organizer saved, human left it
+    add_file(store, "review", ai_profile="p1", action="none")  # human transferred the AI guess
+    crm = FakeCrm({"auto": crm_row("P1"), "review": crm_row("P1"), "not-ours": crm_row("P2")})
     run(store, crm)
-    old = store.files.find_one({"_id": "old"})
-    assert old["truth"]["strength"] == "weak" and old["truth"]["verdict"] == "right"
-    assert old["next_check_at"] > now_utc()
-    opened = store.files.find_one({"_id": "open"})
-    assert "truth" not in opened and opened["next_check_at"] > now_utc()
+    auto = store.files.find_one({"_id": "auto"})
+    assert auto["truth"]["strength"] == "weak" and auto["truth"]["verdict"] == "right"
+    review = store.files.find_one({"_id": "review"})
+    assert review["truth"]["strength"] == "strong" and review["truth"]["verdict"] == "right"
+    assert store.files.find_one({"_id": "not-ours"}) is None
+    assert last_event(capsys)["counts"]["transferred_seen"] == 3
 
 
-def test_running_twice_is_idempotent(store, three_rights):
+def test_search_row_without_profile_or_category_is_skipped(store, capsys):
+    add_file(store, "f1", ai_profile="p1")
+    assert run(store, FakeCrm({"f1": {"status": 4}})) == 0
+    assert "truth" not in store.files.find_one({"_id": "f1"})
+    assert last_event(capsys)["counts"]["truth_skipped_empty"] == 1
+
+
+def test_removed_file_makes_its_hash_active_junk(store, capsys):
+    plain = hash_rule(store, f"file_hash:{'a' * 64}:kind", ["x1", "r1"])
+    human = hash_rule(store, f"file_hash:{'b' * 64}:kind", ["r2"], set_by="human")
+    active = hash_rule(store, f"file_hash:{'d' * 64}:kind", ["r4"], status="active", target={"type": "kind", "value": "needed"})
+    other = hash_rule(store, f"file_hash:{'e' * 64}:kind", ["x9"])
+    assert run(store, FakeCrm(removed=["R1", "r2", "r4"])) == 0
+
+    rule = store.rules.find_one({"_id": plain["_id"]})
+    assert rule["status"] == "active" and rule["target"] == {"type": "kind", "value": "junk"}
+    assert rule["set_by"] == "learner" and rule["version"] > 0
+    for row in (human, active, other):
+        assert store.rules.find_one({"_id": row["_id"]}) == row
+    counts = last_event(capsys)["counts"]
+    assert counts["removed_seen"] == 3 and counts["hash_junk_from_removed"] == 1
+
+
+def test_removed_file_finds_its_hash_from_the_file_record(store, capsys):
+    sha = "c" * 64
+    rule = hash_rule(store, f"file_hash:{sha}:kind", ["x1", "x2", "x3", "x4", "x5"])
+    add_file(store, "old1", sha=sha, verdict="unsure")
+    assert run(store, FakeCrm(removed=["OLD1"])) == 0
+
+    saved = store.rules.find_one({"_id": rule["_id"]})
+    assert saved["status"] == "active" and saved["target"] == {"type": "kind", "value": "junk"}
+    assert last_event(capsys)["counts"]["hash_junk_from_removed"] == 1
+
+
+def test_removed_file_with_hash_already_junk_is_skipped(store, capsys):
+    sha = "9" * 64
+    rule = hash_rule(store, f"file_hash:{sha}:kind", ["j1"], status="active", version=7, target={"type": "kind", "value": "JUNK"})
+    add_file(store, "j2", sha=sha, verdict="junk")
+    assert run(store, FakeCrm(removed=["j1", "J2"])) == 0
+
+    assert store.rules.find_one({"_id": rule["_id"]}) == rule
+    counts = last_event(capsys)["counts"]
+    assert counts["hash_junk_already"] == 1 and counts["hash_junk_from_removed"] == 0
+
+
+def test_running_twice_is_idempotent(store, three_rights, capsys):
     run(store, three_rights)
     before = snapshot(store)
     before.pop("system")
@@ -181,34 +234,35 @@ def test_running_twice_is_idempotent(store, three_rights):
     after.pop("system")
     assert after == before
     assert store.read_settings()["rule_version"] == version
-    assert store.last_run("learn")["counts"]["truth_added"] == 0
+    assert last_event(capsys)["counts"]["truth_added"] == 0
 
 
-def test_lock_held_exits_zero_without_work(store, three_rights):
-    store.get_settings()
-    store.system.update_one({"_id": "settings"}, {"$set": {"learn.lock_until": now_utc() + timedelta(hours=1)}})
+def test_crm_never_overwrites_a_review_truth(store, three_rights, capsys):
+    review_truth = {"profile_id": "p9", "liability_id": "l9", "category_uuid": "c9", "verdict": "wrong_profile", "strength": "strong", "source": "Review_API", "by": "master"}
+    store.files.update_one({"_id": "f0"}, {"$set": {"truth": review_truth}})
     assert run(store, three_rights) == 0
-    assert three_rights.asked == []
-    assert store.last_run("learn") is None
-    assert store.rules.count_documents({}) == 0
+    f0 = store.files.find_one({"_id": "f0"})
+    assert f0["truth"] == review_truth
+    assert "memory" not in f0
+    counts = last_event(capsys)["counts"]
+    assert counts["truth_kept_review"] == 1 and counts["truth_added"] == 2
 
 
 def test_dry_run_writes_nothing(store, three_rights):
     before = snapshot(store)
-    assert run_job(parse_args(["--dry-run"]), store, three_rights, None) == 0
+    assert run_learn(store, three_rights, None, dry_run=True) == 0
     assert snapshot(store) == before
-    assert three_rights.asked                                 # it did read the CRM
+    assert three_rights.asked  # it did read the CRM
 
 
-def test_failure_exits_non_zero_records_error_and_frees_lock(store):
+def test_failure_exits_non_zero(store, capsys):
     add_file(store, "f1")
     assert run(store, FakeCrm(broken=True)) == 1
-    row = store.last_run("learn")
-    assert row["errors"][0]["id"] == "learn" and "ssicrm down" in row["errors"][0]["error"]
-    assert store.read_settings()["learn"]["lock_until"] is None
+    event = last_event(capsys)
+    assert event["ok"] is False and event["errors"] >= 1
 
 
-def test_golden_check_writes_accuracy_row(store):
+def test_golden_check_reports_accuracy(store, capsys):
     for file_id in ("g1", "g2"):
         store.files.insert_one({"_id": file_id, "memory": {"golden": True, "label": {"category_uuid": "c1"}}})
     cds = FakeCds({"g1": "C1", "g2": "c2"})
@@ -217,14 +271,165 @@ def test_golden_check_writes_accuracy_row(store):
         assert run(store, None, cds, "--golden") == 0
     finally:
         os.environ.pop("PER_DOC_SLEEP_SECS")
-    row = store.last_run("golden_check")
+    row = last_event(capsys)
+    assert row["event"] == "golden_check_done"
     assert row["golden"]["total"] == 2 and row["golden"]["right"] == 1
     assert row["golden"]["wrong_ids"] == ["g2"]
     assert row["prompt_version"] == "cat-v2"
 
 
-def test_help_works_without_network():
-    out = subprocess.run([sys.executable, os.path.join(ROOT, "src", "learn_main.py"), "--help"],
-                         capture_output=True, text=True, timeout=60)
-    assert out.returncode == 0
-    assert "--dry-run" in out.stdout and "--golden" in out.stdout
+def test_golden_check_uses_truth_before_memory_label(store, capsys):
+    store.files.insert_many(
+        [
+            {"_id": "g1", "truth": {"category_uuid": "c2"}, "memory": {"golden": True}},
+            {"_id": "g2", "truth": {"category_uuid": "c2"}, "memory": {"golden": True, "label": {"category_uuid": "c1"}}},
+            {"_id": "g3", "truth": {"category_uuid": "c1"}, "memory": {"golden": True, "label": {"category_uuid": "c2"}}},
+        ]
+    )
+    cds = FakeCds({"g1": "c2", "g2": "c2", "g3": "c2"})
+    os.environ["PER_DOC_SLEEP_SECS"] = "0"
+    try:
+        assert run(store, None, cds, "--golden") == 0
+    finally:
+        os.environ.pop("PER_DOC_SLEEP_SECS")
+    row = last_event(capsys)
+    assert row["golden"]["total"] == 3 and row["golden"]["right"] == 2
+    assert row["golden"]["wrong_ids"] == ["g3"]
+
+
+def test_unknown_job_exits_1_without_network(monkeypatch, capsys):
+    monkeypatch.setenv("JOB", "lern")
+    assert main() == 1
+    assert last_event(capsys) == {"event": "job_unknown", "job": "lern", "allowed": ["organizer", "learn", "golden_check"]}
+
+
+def test_crm_search_sends_status_and_date_window_and_reads_every_page():
+    from datetime import datetime, timezone
+    from services import crm_service
+
+    calls = []
+
+    def fake_post(path, columns, order, start, length):
+        calls.append({"path": path, "columns": columns, "start": start})
+        return [{"documentId": f"d{start + i}"} for i in range(length if start == 0 else 3)]
+
+    crm = crm_service.SSICRMService()
+    crm.post_search = fake_post
+    start_at = datetime(2026, 12, 1, 5, tzinfo=timezone.utc)
+    end_at = datetime(2026, 12, 3, 4, 59, 59, tzinfo=timezone.utc)
+    rows = crm.search_documents_by_status(crm_service.TRANSFERRED, start_at, end_at, 5000)
+
+    assert len(rows) == crm_service.LEARN_PAGE_SIZE + 3
+    assert [c["start"] for c in calls] == [0, crm_service.LEARN_PAGE_SIZE]
+    assert calls[0]["path"] == "UnMappedDocument"
+    assert calls[0]["columns"] == [
+        {"columnName": "status", "search": {"value": "4", "operator": 2}},
+        {"columnName": "createdAt", "search": {"value": "2026-12-01T05:00:00+00:00|2026-12-03T04:59:59+00:00", "operator": 4}},
+    ]
+
+
+def test_crm_search_stops_at_limit():
+    from datetime import datetime, timezone
+    from services import crm_service
+
+    calls = []
+
+    def fake_post(path, columns, order, start, length):
+        calls.append({"start": start, "length": length})
+        return [{"documentId": f"d{start + i}"} for i in range(length)]
+
+    crm = crm_service.SSICRMService()
+    crm.post_search = fake_post
+    now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+    rows = crm.search_documents_by_status(crm_service.TRANSFERRED, now, now, 250)
+
+    assert len(rows) == 250
+    assert calls == [{"start": 0, "length": 100}, {"start": 100, "length": 100}, {"start": 200, "length": 50}]
+
+
+def test_crm_search_can_filter_by_action_date():
+    from datetime import datetime, timezone
+    from services import crm_service
+
+    calls = []
+
+    def fake_post(path, columns, order, start, length):
+        calls.append(columns)
+        return []
+
+    crm = crm_service.SSICRMService()
+    crm.post_search = fake_post
+    now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+    crm.search_documents_by_status(crm_service.REMOVED, now, now, 10, "retentionAt")
+    assert calls[0][1]["columnName"] == "retentionAt"
+
+
+def test_old_file_moved_by_a_human_in_the_window_is_learned(store, capsys):
+    """The organizer works the oldest files first: a file created months ago and transferred or
+    removed today must still give truth and junk hashes."""
+    add_file(store, "old-moved", ai_profile="p1", ai_category="c1", action="none")
+    add_file(store, "old-junk", mime="image/png", sha="a" * 64, action="none")
+    hash_rule(store, f"file_hash:{'a' * 64}:kind", ["old-junk"])
+    crm = FakeCrm(late_state={"old-moved": crm_row("p1", category="c2")}, late_removed=["old-junk"])
+
+    assert run(store, crm) == 0
+
+    truth = store.files.find_one({"_id": "old-moved"})["truth"]
+    assert truth["category_uuid"] == "c2" and truth["verdict"] == "wrong_category" and truth["strength"] == "strong"
+    rule = store.rules.find_one({"_id": f"file_hash:{'a' * 64}:kind"})
+    assert rule["status"] == "active" and rule["target"]["value"] == "junk"
+    counts = last_event(capsys)["counts"]
+    assert counts["transferred_seen"] == 1 and counts["removed_seen"] == 1
+
+
+def test_row_found_by_both_dates_is_counted_once(store, capsys):
+    add_file(store, "both", ai_profile="p1")
+    assert run(store, FakeCrm({"both": crm_row("p1")}, removed=["gone"])) == 0
+    counts = last_event(capsys)["counts"]
+    assert counts["transferred_seen"] == 1 and counts["removed_seen"] == 1 and counts["truth_added"] == 1
+
+
+def test_learn_reads_up_to_5000_rows_per_status(store, capsys):
+    crm = FakeCrm()
+    assert run(store, crm) == 0
+    assert sorted(zip(crm.asked, crm.limits)) == [(4, 5000), (4, 5000), (6, 5000), (6, 5000)]
+    counts = last_event(capsys)["counts"]
+    assert "transferred_hit_limit" not in counts and "removed_hit_limit" not in counts
+
+
+def test_learn_counts_when_a_status_hits_the_limit(store, capsys, monkeypatch):
+    from services import doc_org_learn_service
+
+    monkeypatch.setattr(doc_org_learn_service, "SCAN_LIMIT", 2)
+    crm = FakeCrm(state={"d1": crm_row("p1"), "d2": crm_row("p1")}, removed=["r1"])
+    assert run(store, crm) == 0
+    counts = last_event(capsys)["counts"]
+    assert counts["transferred_hit_limit"] == 1
+    assert "removed_hit_limit" not in counts
+
+
+@pytest.mark.parametrize(
+    "action, transferred_by, crm_category, strength, by",
+    [
+        ("saved", "Bean Tran", "c1", "strong", "human"),  # a human confirmed the organizer's save
+        ("none", "DOC ORGANIZER", "c1", "weak", "machine"),  # machine moved the AI answer as it was
+        ("saved", "doc organizer", "c2", "strong", "machine"),  # the answer changed before the transfer
+        ("saved", None, "c1", "weak", "unknown"),  # no name: old rule, organizer save is weak
+        ("none", None, "c1", "strong", "unknown"),
+    ],
+)
+def test_truth_strength_uses_who_transferred(store, action, transferred_by, crm_category, strength, by):
+    add_file(store, "f1", ai_profile="p1", ai_category="c1", action=action)
+    row = {**crm_row("p1", category=crm_category), "transferredByName": transferred_by}
+    assert run(store, FakeCrm({"f1": row})) == 0
+    truth = store.files.find_one({"_id": "f1"})["truth"]
+    assert truth["strength"] == strength and truth["by"] == by
+
+
+def test_machine_users_come_from_settings(store):
+    store.get_settings()
+    store.system.update_one({"_id": "settings"}, {"$set": {"learn.machine_users": ["import bot"]}})
+    add_file(store, "f1", ai_profile="p1", ai_category="c1", action="none")
+    row = {**crm_row("p1"), "transferredByName": "Import Bot"}
+    assert run(store, FakeCrm({"f1": row})) == 0
+    assert store.files.find_one({"_id": "f1"})["truth"]["strength"] == "weak"

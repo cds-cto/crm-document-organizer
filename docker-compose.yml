@@ -21,11 +21,27 @@ services:
       # Local only: service account key (gitignored), mounted through ".:/code".
       # On Cloud Run the attached service account is used instead.
       - GOOGLE_APPLICATION_CREDENTIALS=/code/crm-document-organizer-gcp-secret.json
-    dns:
-      - 8.8.8.8
-
+      # Local runs use staging; without these the code falls back to production.
+      - SSICRM_URL=https://ssi-crm.com/api
+      - CDS_V2_URL=http://cdszone2.1:80/api/organizer/v2
+      # 1 = wait for a debugger on port 5679 before running (see README "Remote debugging")
+      - DEBUGPY=0
+      # Which job main.py runs: organizer (default) | learn | golden_check. DRY_RUN=1 = read only.
+      # - JOB=learn
+      # - DRY_RUN=1
+    # dns:
+    #   - 8.8.8.8
+    networks:
+      - default
+      - cdszone2 # reach the local cdszone2 container by its name: http://cdszone2.1:80
 
     # no restart policy: container exits when the flow finishes
+
+networks:
+  cdszone2:
+    external: true
+    name: cdszone2_default # created by the cdszone2 compose project; start it first
+
 
 # detach mode + rebuild : docker compose up --build -d
 # check live : docker ps -a
