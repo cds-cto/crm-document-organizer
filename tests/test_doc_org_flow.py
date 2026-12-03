@@ -249,11 +249,12 @@ def test_failed_file_is_tried_once_per_run_and_again_next_run(store, files):
     assert store.files.find_one({"_id": "offer"})["attempts"] == 2
 
 
-@pytest.mark.parametrize("status, payload, reason", [
-    (422, {"status": "error", "reason": "pdf_password_protected"}, "pdf_password_protected"),
-    (413, {"detail": "Request Entity Too Large"}, "http 413"),
+@pytest.mark.parametrize("status, payload, reason, note", [
+    (422, {"status": "error", "reason": "pdf_password_protected"}, "pdf_password_protected", "has a password"),
+    (422, {"status": "error", "reason": "file_type_not_supported"}, "file_type_not_supported", "cannot read this file type"),
+    (413, {"detail": "Request Entity Too Large"}, "http 413", "too big"),
 ])
-def test_file_cdszone2_cannot_take_is_never_tried_again(store, files, status, payload, reason):
+def test_file_cdszone2_cannot_take_is_never_tried_again(store, files, status, payload, reason, note):
     flow, crm, cds = make_flow(store, {"offer": files["offer"]})
     cds.classify_file = lambda *a, **k: (status, payload)
     summary = flow.run_once()
@@ -262,9 +263,26 @@ def test_file_cdszone2_cannot_take_is_never_tried_again(store, files, status, pa
     assert reason in row["last_error"]
     assert crm.did(("status", 3), "offer") and not crm.did("clear_pending", "offer")   # Unknown, out of the queue
     assert summary["counts"]["bad_file"] == 1 and "failed" not in summary["counts"]
+    assert note in crm.status_descriptions["offer"]                                    # the human sees why
 
     flow.run_once()
     assert crm.calls.count(("set_pending", "offer")) == 1    # next run does not take it again
+
+
+def test_bad_file_note_never_replaces_a_human_description(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.descriptions = {"offer": "note by human"}
+    cds.classify_file = lambda *a, **k: (422, {"reason": "pdf_password_protected"})
+    flow.run_once()
+    assert crm.did(("status", 3), "offer") and crm.status_descriptions["offer"] is None
+
+
+def test_last_try_failure_writes_no_note(store, files):
+    flow, crm, _ = make_flow(store, {"offer": files["offer"]})
+    crm.save_ok = False
+    for _ in range(5):
+        flow.run_once()
+    assert crm.did(("status", 3), "offer") and crm.status_descriptions["offer"] is None
 
 
 def test_workers_split_files_and_handle_each_once(store, files):
@@ -338,6 +356,17 @@ def test_crm_title_goes_back_on_pending_clear_and_save(store, files):
     assert ("clear_pending", "pixel", "Signature.gif") in crm.titles
     assert ("set_pending", "offer", "Bank Statement.pdf") in crm.titles
     assert store.files.find_one({"_id": "offer"})["crm"]["title"] == "Bank Statement.pdf"
+
+
+@pytest.mark.parametrize("old_title", ["Pending File", " pending file "])
+def test_pending_file_title_is_replaced_by_file_name(store, files, old_title):
+    flow, crm, _ = make_flow(store, {"pixel": files["pixel"]})
+    mark_hash_junk(store, files["pixel"][2])
+    crm.titles_on_row = {"pixel": old_title}
+    crm.files = {"pixel": ("Signature.gif",) + files["pixel"][1:]}
+    flow.run_once()
+    assert ("set_pending", "pixel", "Signature.gif") in crm.titles
+    assert ("clear_pending", "pixel", "Signature.gif") in crm.titles
 
 
 def test_save_without_ai_title_keeps_crm_title(store, files):
@@ -439,6 +468,7 @@ def test_file_type_not_in_read_types_skips_ai_and_goes_to_unknown(store, files):
     summary = flow.run_once()
     assert cds.file_calls == []
     assert crm.did(("status", 3), "memo")
+    assert "cannot read this file type" in crm.status_descriptions["memo"]
     row = store.files.find_one({"_id": "memo"})
     assert row["attempts"] == 5 and "read_types" in row["last_error"]
     assert summary["counts"]["bad_file"] == 1

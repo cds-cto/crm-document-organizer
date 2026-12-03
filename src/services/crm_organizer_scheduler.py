@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from doc_org_fields import DOC_MIMES, clean_id, JUNK, JUNK_REMOVED, NEEDS_REVIEW, SAVE_ROUTES, SAVED, SENT_TO_AI
 from services.cdszone_services import CDSZone2Service
-from services.crm_service import PAGE_SIZE, PROCESSED, UNKNOWN, UNMAPPED, SSICRMService, read_document_row
+from services.crm_service import PAGE_SIZE, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, SSICRMService, read_document_row
 from services.doc_org_store import MAX_ATTEMPTS, DocOrgStore, now_utc
 from services.junk_file_service import check_file, get_file_info
 
@@ -44,10 +44,33 @@ class StepError(RuntimeError):
 class BadFile(StepError):
     """The AI can never read this file: its type is not in settings.read_types, or cdszone2 answered
     422 (password-protected PDF, file type not supported) or 413 (bigger than cdszone2 accepts).
-    Trying again cannot help, so the file is not retried and its CRM row goes to Unknown for a human."""
+    Trying again cannot help, so the file is not retried and its CRM row goes to Unknown for a human.
+    `note` is the short reason written to the CRM description, so the human knows why."""
+
+    def __init__(self, message: str, note: str):
+        super().__init__(message)
+        self.note = note
 
 
 BAD_FILE_HTTP = {413, 422}
+BAD_FILE_NOTES = {
+    "pdf_password_protected": "Doc Organizer: this PDF has a password, so the AI cannot read it.",
+    413: "Doc Organizer: this file is too big for the AI to read.",
+}
+BAD_FILE_NOTE = "Doc Organizer: the AI cannot read this file type."
+
+
+def get_bad_file_note(status: int, reason: Optional[str]) -> str:
+    return BAD_FILE_NOTES.get(str(reason or "").strip().lower()) or BAD_FILE_NOTES.get(status) or BAD_FILE_NOTE
+
+
+def get_crm_title(row_title: Optional[str], file_name: Optional[str]) -> Optional[str]:
+    """The row's own title, or the file name when the row has none. An old organizer wrote the
+    placeholder "Pending File" over the real title, so the placeholder counts as no title."""
+    title = (row_title or "").strip()
+    if not title or title.lower() == PENDING_TITLE.lower():
+        return file_name or row_title
+    return row_title
 
 
 class RunCounts:
@@ -196,8 +219,7 @@ class DocOrgFlow:
                 line["skip_reason"] = "not_in_queue"
                 counts.add("skipped_not_in_queue")
                 return
-            # Never send the storage file name as the title.
-            row["title"] = row.get("title") or (file_doc.get("file") or {}).get("name")
+            row["title"] = get_crm_title(row.get("title"), (file_doc.get("file") or {}).get("name"))
             if crm.set_pending(file_id, row) is None:
                 raise StepError("set_pending failed")
             pending = True
@@ -233,7 +255,8 @@ class DocOrgFlow:
             except Exception as store_error:
                 print(json.dumps({"event": "mark_failed_failed", "file_id": file_id, "error": short_error(store_error)}))
             if pending and last_try:
-                done = self.set_unknown(file_id, crm, row)
+                note = e.note if give_up else None
+                done = self.set_unknown(file_id, crm, row, note)
         finally:
             if pending and not done:
                 try:
@@ -244,11 +267,14 @@ class DocOrgFlow:
             line["ms"] = int((time.monotonic() - began) * 1000)
             print(json.dumps(line))
 
-    def set_unknown(self, file_id: str, crm: SSICRMService, row: dict) -> bool:
+    def set_unknown(self, file_id: str, crm: SSICRMService, row: dict, note: Optional[str] = None) -> bool:
         """Last try failed, or the AI can never read the file: move the row out of the queue to Unknown
-        (row fields kept), so it does not block the oldest-first sync. False means it is still pending."""
+        (row fields kept), so it does not block the oldest-first sync. False means it is still pending.
+        `note` (why the AI cannot read it) goes to the description only when the row has none,
+        so text a human wrote is never replaced."""
+        description = note if note and not (row.get("description") or "").strip() else None
         try:
-            if crm.set_status(file_id, UNKNOWN, row) is not None:
+            if crm.set_status(file_id, UNKNOWN, row, description=description) is not None:
                 return True
             print(json.dumps({"event": "set_unknown_failed", "file_id": file_id}))
         except Exception as e:
@@ -284,13 +310,13 @@ class DocOrgFlow:
         A "review" answer never overwrites what a person set on the row: only its description is added."""
         file_type = get_file_type(info["name"])
         if file_type not in {get_file_type(f".{t}") for t in settings.get("read_types") or ()}:
-            raise BadFile(f"file type '.{file_type}' not in read_types")
+            raise BadFile(f"file type '.{file_type}' not in read_types", BAD_FILE_NOTE)
         crm_profile, crm_liability = clean_id(row.get("profile_id")), clean_id(row.get("liability_id"))
         self.store.set_stage(file_id, SENT_TO_AI)
         status, payload = cds.classify_file(file_buf, info["name"], mime_type, file_id, mail_id, profile_id=crm_profile)
         if status in BAD_FILE_HTTP:
             reason = (payload or {}).get("reason") if isinstance(payload, dict) else None
-            raise BadFile(f"classify_file http {status}: {reason or 'bad_file'}")
+            raise BadFile(f"classify_file http {status}: {reason or 'bad_file'}", get_bad_file_note(status, reason))
         if status != 200 or not isinstance(payload, dict):
             raise StepError(f"classify_file http {status}")
         result = cds.normalize_v2_payload(payload)

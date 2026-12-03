@@ -47,13 +47,15 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
                            shadow and live: save when route is auto / auto_sample;
                            route "review": status 2 (Processed) with the row's own fields and the
                            AI description, so a low-confidence answer never overwrites them
-                           title: pending / clear pending send back the CRM row title (crm.title),
-                           never the storage file name
+                           title: pending / clear pending send back the CRM row title (crm.title);
+                           an empty title or the old placeholder "Pending File" becomes the file name
         on any failure: stage=failed, last_error, clear pending (retried later, max 5 tries);
                         the 5th failed try sets status 3 (Unknown) instead
         bad file (type not in read_types, cdszone2 422 password PDF / type not supported, 413 too big):
                         stage=failed, attempts=5 at once, status 3 (Unknown) -> never retried,
-                        out of the status 0 queue for a human (counted as bad_file)
+                        out of the status 0 queue for a human (counted as bad_file); when the row
+                        has no description, a short reason is written there (password PDF, too big,
+                        type the AI cannot read)
         Review and Unknown rows leave status 0, so they never fill the oldest-first sync pages.
 
 learn job (every day at 12 AM PST, JOB=learn python src/main.py)
