@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from doc_org_fields import DOC_MIMES, clean_id, JUNK, JUNK_REMOVED, NEEDS_REVIEW, SAVE_ROUTES, SAVED, SENT_TO_AI
 from services.cdszone_services import CDSZone2Service
-from services.crm_service import PAGE_SIZE, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, SSICRMService, read_document_row
+from services.crm_service import PAGE_SIZE, PENDING, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, SSICRMService, read_document_row
 from services.doc_org_store import MAX_ATTEMPTS, DocOrgStore, now_utc
 from services.junk_file_service import check_file, get_file_info
 
@@ -35,6 +35,16 @@ def keep_crm_profile(result: dict, crm_profile: Optional[str], crm_liability: Op
     if not liability_id and crm_profile and str(profile_id or "").strip().lower() == str(crm_profile).strip().lower():
         liability_id = crm_liability
     return profile_id, liability_id
+
+
+def get_saved_status(ai_status) -> int:
+    """CRM status for a saved answer: the one cdszone2 sent, or Processed when it sent none or one that
+    would leave the row in the queue (Unmapped / Pending) and block the oldest-first sync."""
+    try:
+        status = int(ai_status)
+    except (TypeError, ValueError):
+        return PROCESSED
+    return PROCESSED if status in (UNMAPPED, PENDING) else status
 
 
 class StepError(RuntimeError):
@@ -254,7 +264,7 @@ class DocOrgFlow:
                 self.store.mark_failed(file_id, error, give_up=give_up)
             except Exception as store_error:
                 print(json.dumps({"event": "mark_failed_failed", "file_id": file_id, "error": short_error(store_error)}))
-            if pending and last_try:
+            if last_try:
                 note = e.note if give_up else None
                 done = self.set_unknown(file_id, crm, row, note)
         finally:
@@ -267,13 +277,19 @@ class DocOrgFlow:
             line["ms"] = int((time.monotonic() - began) * 1000)
             print(json.dumps(line))
 
-    def set_unknown(self, file_id: str, crm: SSICRMService, row: dict, note: Optional[str] = None) -> bool:
+    def set_unknown(self, file_id: str, crm: SSICRMService, row: Optional[dict], note: Optional[str] = None) -> bool:
         """Last try failed, or the AI can never read the file: move the row out of the queue to Unknown
-        (row fields kept), so it does not block the oldest-first sync. False means it is still pending.
+        (row fields kept), so it does not block the oldest-first sync. False means it is not moved.
+        A failure before the row was read reads it again here; a row no longer in the queue is left alone.
         `note` (why the AI cannot read it) goes to the description only when the row has none,
         so text a human wrote is never replaced."""
-        description = note if note and not (row.get("description") or "").strip() else None
         try:
+            if row is None:
+                row = crm.read_document(file_id)
+                if row is None or int(row.get("status") or 0) != UNMAPPED:
+                    print(json.dumps({"event": "set_unknown_skipped", "file_id": file_id, "reason": "not_in_queue"}))
+                    return False
+            description = note if note and not (row.get("description") or "").strip() else None
             if crm.set_status(file_id, UNKNOWN, row, description=description) is not None:
                 return True
             print(json.dumps({"event": "set_unknown_failed", "file_id": file_id}))
@@ -326,10 +342,7 @@ class DocOrgFlow:
         description = self.store.get_ai_description(file_id)
 
         is_sure = result["route"] in SAVE_ROUTES
-        if not is_sure:
-            crm_status = PROCESSED
-        else:
-            crm_status = result["status"] if result.get("status") is not None else 0
+        crm_status = get_saved_status(result.get("status")) if is_sure else PROCESSED
         profile_id, liability_id = keep_crm_profile(result, crm_profile, crm_liability)
         saved = crm.save_changes(
             document_id=file_id,

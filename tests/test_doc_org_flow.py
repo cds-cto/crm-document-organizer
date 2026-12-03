@@ -460,6 +460,66 @@ def test_last_try_moves_row_to_unknown(store, files):
     assert store.files.find_one({"_id": "offer"})["attempts"] == 5
 
 
+@pytest.mark.parametrize("ai_status", [None, "", 0, 1, "1"])
+def test_sure_answer_without_a_done_status_goes_to_processed(store, files, ai_status):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    real_classify = cds.classify_file
+
+    def classify_with_status(*args, **kwargs):
+        status, payload = real_classify(*args, **kwargs)
+        return status, {**payload, "status": ai_status}
+
+    cds.classify_file = classify_with_status
+    flow.run_once()
+    assert crm.saved["offer"]["status"] == 2
+
+
+def test_last_try_failure_before_pending_moves_row_to_unknown(store, files):
+    flow, crm, _ = make_flow(store, {"offer": files["offer"]})
+    crm.set_pending = lambda doc_id, row: None
+    for _ in range(4):
+        flow.run_once()
+    assert not crm.did(("status", 3), "offer")
+    flow.run_once()
+    assert crm.did(("status", 3), "offer") and not crm.did("clear_pending", "offer")
+    assert store.files.find_one({"_id": "offer"})["attempts"] == 5
+
+
+def test_last_try_failure_before_row_read_reads_it_again(store, files):
+    flow, crm, _ = make_flow(store, {"offer": files["offer"]})
+    store.files.insert_one({"_id": "offer", "stage": "new", "attempts": 4})
+    real_read = crm.read_document
+    reads = []
+
+    def read_fails_once(doc_id):
+        reads.append(doc_id)
+        if len(reads) == 1:
+            raise RuntimeError("crm down")
+        return real_read(doc_id)
+
+    crm.read_document = read_fails_once
+    flow.run_once()
+    assert crm.did(("status", 3), "offer")
+
+
+def test_last_try_failure_leaves_a_row_out_of_the_queue_alone(store, files):
+    flow, crm, _ = make_flow(store, {"offer": files["offer"]})
+    store.files.insert_one({"_id": "offer", "stage": "new", "attempts": 4})
+    real_read = crm.read_document
+    reads = []
+
+    def read_fails_then_moved(doc_id):
+        reads.append(doc_id)
+        if len(reads) == 1:
+            raise RuntimeError("crm down")
+        crm.row_status["offer"] = 4
+        return real_read(doc_id)
+
+    crm.read_document = read_fails_then_moved
+    flow.run_once()
+    assert not crm.did(("status", 3), "offer")
+
+
 def test_file_type_not_in_read_types_skips_ai_and_goes_to_unknown(store, files):
     flow, crm, cds = make_flow(store, {"memo": ("memo.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK")})
     summary = flow.run_once()
