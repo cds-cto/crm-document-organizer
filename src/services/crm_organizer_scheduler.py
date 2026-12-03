@@ -97,8 +97,8 @@ class DocOrgFlow:
     """
     v2 run, unmapped documents only: Pass 1 syncs unmapped documents into Mongo; Pass 2 splits the to-do files
     between N workers in code; each worker checks junk without AI and sends needed/unsure files to cdszone2 v2.
-    Both modes save auto / auto_sample results; a "review" result keeps the row's own fields, gets the
-    AI description and goes to Processed. A file the AI cannot read, or one out of tries, goes to Unknown.
+    Both modes save the AI fields for every route; a "review" result goes to Processed for a human to check.
+    A file the AI cannot read, or one out of tries, goes to Unknown.
     Shadow mode (settings.mode != "live") also never deletes junk.
     """
 
@@ -305,9 +305,10 @@ class DocOrgFlow:
         counts: RunCounts,
         row: dict,
     ) -> bool:
-        """Returns True when the CRM row was written (saved, or moved to Processed). The profile the CRM
-        row already has goes to cdszone2 as a hint, and is kept when the AI finds no profile.
-        A "review" answer never overwrites what a person set on the row: only its description is added."""
+        """Returns True when the CRM row was written. The profile the CRM row already has goes to cdszone2
+        as a hint. Every route writes the AI title / category / profile / liability; a field the AI left
+        empty keeps the row's own value. A "review" answer goes to Processed (stage needs_review), so the
+        learn job can learn from what a human changes later."""
         file_type = get_file_type(info["name"])
         if file_type not in {get_file_type(f".{t}") for t in settings.get("read_types") or ()}:
             raise BadFile(f"file type '.{file_type}' not in read_types", BAD_FILE_NOTE)
@@ -324,22 +325,22 @@ class DocOrgFlow:
         counts.add(result["route"] or "no_route")
         description = self.store.get_ai_description(file_id)
 
-        if result["route"] in SAVE_ROUTES:
-            profile_id, liability_id = keep_crm_profile(result, crm_profile, crm_liability)
-            saved = crm.save_changes(
-                document_id=file_id,
-                profile_id=profile_id,
-                liability_id=liability_id,
-                title=result.get("title") or row.get("title") or info["name"],
-                category=result.get("category_uuid") or "",
-                status=result.get("status") if result.get("status") is not None else 0,
-                description=description,
-            )
-            if saved is None:
-                raise StepError("save_changes failed")
-            self.store.finish_file(file_id, SAVED, {"action": "saved", "ok": True, "error": None})
-            return True
-        if crm.set_status(file_id, PROCESSED, row, description=description) is None:
-            raise StepError("set processed failed")
-        self.store.finish_file(file_id, NEEDS_REVIEW, {"action": "processed", "ok": True, "error": None})
+        is_sure = result["route"] in SAVE_ROUTES
+        if not is_sure:
+            crm_status = PROCESSED
+        else:
+            crm_status = result["status"] if result.get("status") is not None else 0
+        profile_id, liability_id = keep_crm_profile(result, crm_profile, crm_liability)
+        saved = crm.save_changes(
+            document_id=file_id,
+            profile_id=profile_id,
+            liability_id=liability_id,
+            title=result.get("title") or row.get("title") or info["name"],
+            category=result.get("category_uuid") or row.get("category") or "",
+            status=crm_status,
+            description=description,
+        )
+        if saved is None:
+            raise StepError("save_changes failed")
+        self.store.finish_file(file_id, SAVED if is_sure else NEEDS_REVIEW, {"action": "saved", "ok": True, "error": None})
         return True

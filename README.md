@@ -44,9 +44,10 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
                                                                            confidence / route / decision_by
                            profile_id = the profile the CRM row already has (hint for the SQL search);
                            pending, clear pending and save keep that profile / liability when the AI finds none
-                           shadow and live: save when route is auto / auto_sample;
-                           route "review": status 2 (Processed) with the row's own fields and the
-                           AI description, so a low-confidence answer never overwrites them
+                           shadow and live: every route saves the AI title / category / profile /
+                           liability + description (a field the AI left empty keeps the row's value);
+                           route "review": status 2 (Processed), stage needs_review, so a human checks
+                           it and the learn job learns from what they change
                            title: pending / clear pending send back the CRM row title (crm.title);
                            an empty title or the old placeholder "Pending File" becomes the file name
         on any failure: stage=failed, last_error, clear pending (retried later, max 5 tries);

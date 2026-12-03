@@ -187,8 +187,9 @@ def test_live_run_deletes_junk_only_when_switch_is_on(store, files):
     assert store.files.find_one({"_id": "pixel"})["crm_write"]["action"] == "deleted"
 
 
-def test_live_review_route_moves_row_to_processed_with_ai_description(store, files):
-    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review", mode="live")
+@pytest.mark.parametrize("mode", ["live", "shadow"])
+def test_review_route_saves_ai_fields_and_moves_row_to_processed(store, files, mode):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review", mode=mode)
     crm.profiles = {"offer": ("P9", "L9")}
     crm.categories = {"offer": "cat-by-human"}
     real_classify = cds.classify_file
@@ -199,34 +200,30 @@ def test_live_review_route_moves_row_to_processed_with_ai_description(store, fil
 
     cds.classify_file = classify_and_write_ai
     flow.run_once()
-    assert not crm.did("save", "offer") and not crm.did("clear_pending", "offer")
-    assert crm.did(("status", 2), "offer")
-    assert crm.status_descriptions["offer"] == "Offer letter"
-    sent = [r for a, d, r in crm.rows_sent if a == ("status", 2)][0]
-    assert (sent["profile_id"], sent["liability_id"], sent["category"]) == ("P9", "L9", "cat-by-human")
+    assert crm.did("save", "offer") and not crm.did("clear_pending", "offer")
+    sent = crm.saved["offer"]
+    assert (sent["profile_id"], sent["liability_id"], sent["category"], sent["title"]) == ("p1", "l1", "c1", "Offer")
+    assert sent["status"] == 2 and sent["description"] == "Offer letter"
     row = store.files.find_one({"_id": "offer"})
-    assert row["stage"] == "needs_review" and row["crm_write"]["action"] == "processed"
+    assert row["stage"] == "needs_review" and row["crm_write"]["action"] == "saved"
 
 
-def test_shadow_review_route_moves_row_to_processed_with_ai_description(store, files):
-    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review", mode="shadow")
+def test_review_route_keeps_row_fields_the_ai_left_empty(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review")
+    cds.profile = cds.liability = ""
     crm.profiles = {"offer": ("P9", "L9")}
     crm.categories = {"offer": "cat-by-human"}
     real_classify = cds.classify_file
 
-    def classify_and_write_ai(*args, **kwargs):
-        store.files.update_one({"_id": "offer"}, {"$set": {"ai.description_short": "Offer letter"}})
-        return real_classify(*args, **kwargs)
+    def classify_without_category(*args, **kwargs):
+        status, payload = real_classify(*args, **kwargs)
+        return status, {**payload, "category_uuid": ""}
 
-    cds.classify_file = classify_and_write_ai
+    cds.classify_file = classify_without_category
     flow.run_once()
-    assert not crm.did("save", "offer") and not crm.did("clear_pending", "offer")
-    assert crm.did(("status", 2), "offer")
-    assert crm.status_descriptions["offer"] == "Offer letter"
-    sent = [r for a, d, r in crm.rows_sent if a == ("status", 2)][0]
-    assert (sent["profile_id"], sent["liability_id"], sent["category"]) == ("P9", "L9", "cat-by-human")
-    row = store.files.find_one({"_id": "offer"})
-    assert row["stage"] == "needs_review" and row["crm_write"]["action"] == "processed"
+    sent = crm.saved["offer"]
+    assert (sent["profile_id"], sent["liability_id"], sent["category"]) == ("p9", "l9", "cat-by-human")
+    assert sent["status"] == 2
 
 
 def test_failed_save_marks_failed_and_clears_pending(store, files):
