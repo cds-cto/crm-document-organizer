@@ -225,7 +225,6 @@ production; no environment variable overrides them or the secret names:
 | `FRESH_MINUTES`                  | Take only files seen in the CRM queue this recently, default `60` |
 | `JOB`                            | `organizer` (default), `learn` or `golden_check` |
 | `DRY_RUN`                        | `1`: `learn` / `golden_check` read and count only (the organizer ignores it) |
-| `DEBUGPY`                        | `1`: `main.py` waits for a debugger on port `5679` before running |
 
 The service account `crm-document-organizer@polling-apps.iam.gserviceaccount.com` has
 `roles/secretmanager.secretAccessor` on all three secrets. Locally, use its key file
@@ -333,6 +332,8 @@ set in the Dockerfile; no key file is needed there.
 
 `debugpy` is bundled and the container exposes port `5679`. To debug:
 
-1. Add `- DEBUGPY=1` under `environment:` in `docker-compose.yml` (without it the job runs straight away).
+1. In your working copy, uncomment `debugpy.listen(...)` and `debugpy.wait_for_client()` at the
+   bottom of `src/main.py` (the job then waits for a debugger before running). **Never commit**
+   this change: on Cloud Run the job would hang waiting for a debugger.
 2. Start the container (`docker-compose up --build`).
 3. Attach using the **"Python: Remote Attach"** configuration in `.vscode/launch.json`.
