@@ -203,7 +203,8 @@ Credentials are read from **GCP Secret Manager** at startup (`src/start_up.py`).
 
 Only the first `:` splits the value, so the password may contain `:`.
 
-Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`:
+Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`. They are hard-coded to
+production; no environment variable overrides them or the secret names:
 
 | Setting    | Value                                            |
 | ---------- | ------------------------------------------------ |
@@ -222,8 +223,8 @@ Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`:
 | `RUN_MINUTES`                    | Time box for one run, default `10` |
 | `SYNC_MAX_PAGES`                 | Pass 1: pages of 100 unmapped documents (oldest first) per run, default `5` = at most 500 files; every run starts again from the first page |
 | `FRESH_MINUTES`                  | Take only files seen in the CRM queue this recently, default `60` |
-| `SSICRM_URL`, `CDS_V2_URL`, `MONGO_DB` | Override the `APP_SETTING` value (default: production), e.g. for staging |
-| `SSICRM_LOGIN_SECRET`, `CDS_LOGIN_SECRET`, `MONGO_URI_SECRET` | Override the Secret Manager name of each secret (default: the names above) |
+| `JOB`                            | `organizer` (default), `learn` or `golden_check` |
+| `DRY_RUN`                        | `1`: `learn` / `golden_check` read and count only (the organizer ignores it) |
 | `DEBUGPY`                        | `1`: `main.py` waits for a debugger on port `5679` before running |
 
 The service account `crm-document-organizer@polling-apps.iam.gserviceaccount.com` has
@@ -262,16 +263,14 @@ secret names) so you can check where it reads and writes. The organizer prints o
 
 ## Running against staging
 
-Unset values fall back to production, so set **all** of them. cdszone2 staging must use the same
+The URLs, Mongo database and secret names are hard-coded to production in `src/constant.py`.
+To run against staging, edit `APP_SETTING` (and `GCP_SECRET` names if staging secrets differ) in
+your working copy only, and **never commit** that change. cdszone2 staging must use the same
 Mongo database as the organizer (it reads `settings` and writes the `ai` / `memory` fields there).
 
 ```powershell
-$env:GCP_PROJECT = "<staging project>"            # or keep 320354900727 and override the secret names
+$env:GCP_PROJECT = "<staging project>"            # or keep 320354900727
 $env:GOOGLE_APPLICATION_CREDENTIALS = "crm-document-organizer-gcp-secret.json"
-$env:SSICRM_URL = "https://<ssicrm-staging>/api"
-$env:CDS_V2_URL = "https://<cdszone2-staging>/api/organizer/v2"
-$env:MONGO_DB   = "<staging db>"
-# $env:SSICRM_LOGIN_SECRET / CDS_LOGIN_SECRET / MONGO_URI_SECRET when staging secrets have other names
 $env:RUN_MINUTES = "2"; $env:SYNC_MAX_PAGES = "1"
 python src/main.py
 $env:JOB = "learn"; $env:DRY_RUN = "1"; python src/main.py
@@ -281,6 +280,7 @@ $env:JOB = "golden_check"; python src/main.py
 
 Stop on the first line if `run_targets` shows a production URL or database.
 
+## Running tests
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
@@ -333,6 +333,6 @@ set in the Dockerfile; no key file is needed there.
 
 `debugpy` is bundled and the container exposes port `5679`. To debug:
 
-1. Set `DEBUGPY=1` in `docker-compose.yml` (without it the job runs straight away).
+1. Add `- DEBUGPY=1` under `environment:` in `docker-compose.yml` (without it the job runs straight away).
 2. Start the container (`docker-compose up --build`).
 3. Attach using the **"Python: Remote Attach"** configuration in `.vscode/launch.json`.

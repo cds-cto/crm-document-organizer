@@ -202,7 +202,7 @@ class SSICRMService:
     @staticmethod
     def _fit_description(description: Optional[str]) -> str:
         """Return the description as it is, or cut to MAX_DESCRIPTION_LENGTH characters ending with "..."."""
-        text = description or ""
+        text = (description or "").strip()
         if len(text) <= MAX_DESCRIPTION_LENGTH:
             return text
         return text[: MAX_DESCRIPTION_LENGTH - 3].rstrip() + "..."
