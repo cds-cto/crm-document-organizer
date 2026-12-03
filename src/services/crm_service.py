@@ -52,6 +52,9 @@ def read_document_state(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# SSICRM refuses a document whose description is longer than this many characters
+MAX_DESCRIPTION_LENGTH = 500
+
 class SSICRMService:
     """
     Encapsulates all interactions with SSICRM.
@@ -159,7 +162,7 @@ class SSICRMService:
             "liabilityId": liability_id,
             "title": title,
             "category": category,
-            "description": str(description or "").strip(),
+            "description": self._fit_description(description),
             "status": status,
         }
         res = self.r.put(url, json=data, headers=headers, timeout=60)
@@ -195,6 +198,14 @@ class SSICRMService:
             print(f"Failed to set status {status} for document {document_id}. " f"Status code: {res.status_code}; Body: {res.text[:400]}")
             return None
         return res.json()
+
+    @staticmethod
+    def _fit_description(description: Optional[str]) -> str:
+        """Return the description as it is, or cut to MAX_DESCRIPTION_LENGTH characters ending with "..."."""
+        text = description or ""
+        if len(text) <= MAX_DESCRIPTION_LENGTH:
+            return text
+        return text[: MAX_DESCRIPTION_LENGTH - 3].rstrip() + "..."
 
     def delete_document(self, document_id: str) -> bool:
         self._require_auth()

@@ -60,3 +60,26 @@ class CDSZone2Service:
         out["route"] = str(payload.get("route") or "").strip().lower() or None
         out["decision_by"] = str(payload.get("decision_by") or "").strip().lower() or None
         return out
+        
+    def normalize_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Normalizes CDS responses into:
+          status, title, category_uuid, ProfileId, LiabilityId, description
+        """
+        if not isinstance(payload, dict):
+            return {
+                "status": None,
+                "title": None,
+                "category_uuid": None,
+                "ProfileId": None,
+                "LiabilityId": None,
+                "description": None,
+            }
+        return {
+            "status": payload.get("status"),
+            "title": payload.get("title"),
+            "category_uuid": payload.get("category_uuid"),
+            "ProfileId": payload.get("ProfileId"),
+            "LiabilityId": payload.get("LiabilityId"),
+            "description": payload.get("description"),
+        }
