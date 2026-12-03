@@ -8,10 +8,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from doc_org_fields import DOC_MIMES, JUNK, JUNK_REMOVED, NEEDS_REVIEW, SAVE_ROUTES, SAVED, SENT_TO_AI
+from doc_org_fields import DOC_MIMES, clean_id, JUNK, JUNK_REMOVED, NEEDS_REVIEW, SAVE_ROUTES, SAVED, SENT_TO_AI
 from services.cdszone_services import CDSZone2Service
-from services.crm_service import PAGE_SIZE, SSICRMService, read_document_row
-from services.doc_org_store import DocOrgStore, now_utc
+from services.crm_service import PAGE_SIZE, PROCESSED, UNKNOWN, UNMAPPED, SSICRMService, read_document_row
+from services.doc_org_store import MAX_ATTEMPTS, DocOrgStore, now_utc
 from services.junk_file_service import check_file, get_file_info
 
 URL_TEXT = re.compile(r"https?://\S+")
@@ -20,6 +20,11 @@ URL_TEXT = re.compile(r"https?://\S+")
 def short_error(error: Exception) -> str:
     """Type + message, with URLs (signed download links) removed. Never a payload."""
     return f"{type(error).__name__}: {URL_TEXT.sub('<url>', str(error))}"[:300]
+
+
+def get_file_type(file_name: Optional[str]) -> str:
+    name = str(file_name or "")
+    return name.rsplit(".", 1)[-1].strip().lower() if "." in name else ""
 
 
 def keep_crm_profile(result: dict, crm_profile: Optional[str], crm_liability: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -37,8 +42,9 @@ class StepError(RuntimeError):
 
 
 class BadFile(StepError):
-    """cdszone2 answered 422 (the AI can never read this file: password-protected PDF, file type not
-    supported) or 413 (the file is bigger than cdszone2 accepts). Trying again cannot help, so the file is not retried and stays in the CRM queue for a human."""
+    """The AI can never read this file: its type is not in settings.read_types, or cdszone2 answered
+    422 (password-protected PDF, file type not supported) or 413 (bigger than cdszone2 accepts).
+    Trying again cannot help, so the file is not retried and its CRM row goes to Unknown for a human."""
 
 
 BAD_FILE_HTTP = {413, 422}
@@ -68,7 +74,8 @@ class DocOrgFlow:
     """
     v2 run, unmapped documents only: Pass 1 syncs unmapped documents into Mongo; Pass 2 splits the to-do files
     between N workers in code; each worker checks junk without AI and sends needed/unsure files to cdszone2 v2.
-    Both modes save only auto / auto_sample results and leave "review" files in the CRM queue untouched.
+    Both modes save auto / auto_sample results; a "review" result keeps the row's own fields, gets the
+    AI description and goes to Processed. A file the AI cannot read, or one out of tries, goes to Unknown.
     Shadow mode (settings.mode != "live") also never deletes junk.
     """
 
@@ -174,16 +181,24 @@ class DocOrgFlow:
     def handle_file(self, file_doc: dict, settings: dict, mode: str, crm: SSICRMService, cds: CDSZone2Service, counts: RunCounts):
         file_id = file_doc["_id"]
         mail_id = file_doc.get("mail_id")
-        crm_part = file_doc.get("crm") or {}
-        crm_profile, crm_liability = crm_part.get("profile_id"), crm_part.get("liability_id")
-        # The CRM PUT overwrites the title: send back the row's own title, never the storage file name.
-        file_title = crm_part.get("title") or (file_doc.get("file") or {}).get("name")
         first_time = not file_doc.get("check")
+        last_try = int(file_doc.get("attempts") or 0) + 1 >= MAX_ATTEMPTS
         line: Dict[str, Any] = {"file_id": file_id, "mail_id": mail_id, "skip_reason": None, "verdict": None, "route": None, "confidence": None, "decision_by": None, "ms": 0, "error_type": None}
         began = time.monotonic()
+        row: Optional[dict] = None
         pending = done = False
         try:
-            if crm.set_pending(file_id, title=file_title, profile_id=crm_profile, liability_id=crm_liability) is None:
+            # The CRM PUT overwrites every field: read the row as it is now and send its own values back.
+            row = crm.read_document(file_id)
+            if row is None:
+                raise StepError("document not found in CRM")
+            if int(row.get("status") or 0) != UNMAPPED:
+                line["skip_reason"] = "not_in_queue"
+                counts.add("skipped_not_in_queue")
+                return
+            # Never send the storage file name as the title.
+            row["title"] = row.get("title") or (file_doc.get("file") or {}).get("name")
+            if crm.set_pending(file_id, row) is None:
                 raise StepError("set_pending failed")
             pending = True
             preview_url = crm.preview_document(file_id)
@@ -205,26 +220,40 @@ class DocOrgFlow:
                 line["skip_reason"] = "junk"
                 done = self.handle_junk(file_id, settings, mode, crm)
             else:
-                done = self.handle_needed(file_id, mail_id, file_buf, mime_type or info["mime"], info, crm, cds, line, counts, crm_profile, crm_liability, file_title)
+                done = self.handle_needed(file_id, mail_id, file_buf, mime_type or info["mime"], info, settings, crm, cds, line, counts, row)
         except Exception as e:
             line["error_type"] = type(e).__name__
             error = short_error(e)
             give_up = isinstance(e, BadFile)
+            last_try = last_try or give_up
             counts.add("bad_file" if give_up else "failed")
             counts.add_error(file_id, error)
             try:
                 self.store.mark_failed(file_id, error, give_up=give_up)
             except Exception as store_error:
                 print(json.dumps({"event": "mark_failed_failed", "file_id": file_id, "error": short_error(store_error)}))
+            if pending and last_try:
+                done = self.set_unknown(file_id, crm, row)
         finally:
             if pending and not done:
                 try:
-                    if crm.clear_pending(file_id, title=file_title, profile_id=crm_profile, liability_id=crm_liability) is None:
+                    if crm.clear_pending(file_id, row) is None:
                         print(json.dumps({"event": "clear_pending_failed", "file_id": file_id}))
                 except Exception as e:
                     print(json.dumps({"event": "clear_pending_failed", "file_id": file_id, "error": short_error(e)}))
             line["ms"] = int((time.monotonic() - began) * 1000)
             print(json.dumps(line))
+
+    def set_unknown(self, file_id: str, crm: SSICRMService, row: dict) -> bool:
+        """Last try failed, or the AI can never read the file: move the row out of the queue to Unknown
+        (row fields kept), so it does not block the oldest-first sync. False means it is still pending."""
+        try:
+            if crm.set_status(file_id, UNKNOWN, row) is not None:
+                return True
+            print(json.dumps({"event": "set_unknown_failed", "file_id": file_id}))
+        except Exception as e:
+            print(json.dumps({"event": "set_unknown_failed", "file_id": file_id, "error": short_error(e)}))
+        return False
 
     def handle_junk(self, file_id: str, settings: dict, mode: str, crm: SSICRMService) -> bool:
         """Returns True when the CRM document is gone (no pending flag to clear)."""
@@ -243,18 +272,20 @@ class DocOrgFlow:
         file_buf,
         mime_type: str,
         info: dict,
+        settings: dict,
         crm: SSICRMService,
         cds: CDSZone2Service,
         line: dict,
         counts: RunCounts,
-        crm_profile: Optional[str] = None,
-        crm_liability: Optional[str] = None,
-        file_title: Optional[str] = None,
+        row: dict,
     ) -> bool:
-        """Returns True when the classification was saved to the CRM. The profile the CRM row already
-        has goes to cdszone2 as a hint, and is kept when the AI finds no profile.
-        A "review" result is never written (shadow or live): a low-confidence answer must not
-        overwrite what a person already set on the row."""
+        """Returns True when the CRM row was written (saved, or moved to Processed). The profile the CRM
+        row already has goes to cdszone2 as a hint, and is kept when the AI finds no profile.
+        A "review" answer never overwrites what a person set on the row: only its description is added."""
+        file_type = get_file_type(info["name"])
+        if file_type not in {get_file_type(f".{t}") for t in settings.get("read_types") or ()}:
+            raise BadFile(f"file type '.{file_type}' not in read_types")
+        crm_profile, crm_liability = clean_id(row.get("profile_id")), clean_id(row.get("liability_id"))
         self.store.set_stage(file_id, SENT_TO_AI)
         status, payload = cds.classify_file(file_buf, info["name"], mime_type, file_id, mail_id, profile_id=crm_profile)
         if status in BAD_FILE_HTTP:
@@ -265,6 +296,7 @@ class DocOrgFlow:
         result = cds.normalize_v2_payload(payload)
         line.update(route=result["route"], confidence=result["confidence"], decision_by=result["decision_by"])
         counts.add(result["route"] or "no_route")
+        description = self.store.get_ai_description(file_id)
 
         if result["route"] in SAVE_ROUTES:
             profile_id, liability_id = keep_crm_profile(result, crm_profile, crm_liability)
@@ -272,16 +304,16 @@ class DocOrgFlow:
                 document_id=file_id,
                 profile_id=profile_id,
                 liability_id=liability_id,
-                title=result.get("title") or file_title or info["name"],
+                title=result.get("title") or row.get("title") or info["name"],
                 category=result.get("category_uuid") or "",
                 status=result.get("status") if result.get("status") is not None else 0,
-                description=self.store.get_ai_description(file_id),
+                description=description,
             )
             if saved is None:
                 raise StepError("save_changes failed")
             self.store.finish_file(file_id, SAVED, {"action": "saved", "ok": True, "error": None})
             return True
-        # Review route: leave the document untouched in the CRM queue for a human (pending is cleared
-        # with the row's own title, profile and liability).
-        self.store.finish_file(file_id, NEEDS_REVIEW, {"action": "none", "ok": True, "error": None})
-        return False
+        if crm.set_status(file_id, PROCESSED, row, description=description) is None:
+            raise StepError("set processed failed")
+        self.store.finish_file(file_id, NEEDS_REVIEW, {"action": "processed", "ok": True, "error": None})
+        return True

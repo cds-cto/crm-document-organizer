@@ -28,27 +28,33 @@ SQL (`UnMappedEmails.SentFrom` -> active `Profiles` by email contact).
 ```
 crm-document-organizer (every 3 hours, RUN_MINUTES time box)        cdszone2 /api/organizer/v2
 Document flow (RUN_MINUTES time box)
-Pass 1  page UnMappedDocument/search (300/page)
+Pass 1  page UnMappedDocument/search, status 0 oldest first (100/page, SYNC_MAX_PAGES pages)
         bulk upsert crm-doc-organizer-files (idempotent)
 Pass 2  read the to-do files once, split them between N workers in code (settings.workers),
         each worker with its own HTTP sessions; no lock in Mongo:
-        take the next file + set CRM pending
+        take the next file, read its CRM row again (skip it when it is no longer status 0),
+        set CRM pending (every status PUT sends back the row's own title / profile / liability /
+        category / description, because the CRM PUT overwrites every field)
         preview -> download -> sha256 + size / image size / pdf pages
         junk check (hash rule + score, no AI)
           junk          -> shadow: record only | live + junk_delete_on: DELETE in SSICRM
-          needed/unsure -> POST /file/classify (multipart file, file_id, mail_id, profile_id) ► title / category /
+          needed/unsure -> file type not in settings.read_types: bad file, no AI call (see below)
+                           POST /file/classify (multipart file, file_id, mail_id, profile_id) ► title / category /
                                                                            profile / liability +
                                                                            confidence / route / decision_by
                            profile_id = the profile the CRM row already has (hint for the SQL search);
                            pending, clear pending and save keep that profile / liability when the AI finds none
-                           shadow and live: save only when route is auto / auto_sample,
-                           leave "review" files in the CRM queue untouched
+                           shadow and live: save when route is auto / auto_sample;
+                           route "review": status 2 (Processed) with the row's own fields and the
+                           AI description, so a low-confidence answer never overwrites them
                            title: pending / clear pending send back the CRM row title (crm.title),
                            never the storage file name
-        on any failure: stage=failed, last_error, clear pending (retried later, max 5 tries)
-        cdszone2 422 (file the AI can never read: password PDF, type not supported) or 413 (file too big):
-                        stage=failed, attempts=5 at once, clear pending -> never retried,
-                        stays in the CRM queue for a human (counted as bad_file)
+        on any failure: stage=failed, last_error, clear pending (retried later, max 5 tries);
+                        the 5th failed try sets status 3 (Unknown) instead
+        bad file (type not in read_types, cdszone2 422 password PDF / type not supported, 413 too big):
+                        stage=failed, attempts=5 at once, status 3 (Unknown) -> never retried,
+                        out of the status 0 queue for a human (counted as bad_file)
+        Review and Unknown rows leave status 0, so they never fill the oldest-first sync pages.
 
 learn job (every day at 12 AM PST, JOB=learn python src/main.py)
         CRM status 4 (Transferred), created or transferred in the last 3 days, oldest 5000 -> truth | label_memory | make_rules
@@ -109,9 +115,10 @@ Read at the start of every run; created with these defaults when missing:
 
 | Key | Default | Meaning |
 | --- | ------- | ------- |
-| `mode` | `shadow` | `shadow`: record every verdict, delete nothing. `live`: also delete junk when `junk_delete_on`. Both save only `auto` / `auto_sample` results and leave `review` files in the CRM queue |
+| `mode` | `shadow` | `shadow`: record every verdict, delete nothing. `live`: also delete junk when `junk_delete_on`. Both save `auto` / `auto_sample` results and move `review` files to status 2 (Processed) with only the AI description added |
 | `junk_delete_on` | `false` | Live mode only: delete junk documents in SSICRM |
 | `workers` | `4` | Parallel workers in Pass 2 |
+| `read_types` | `pdf, png, jpg, jpeg, gif, webp` | File name extensions the AI can read, read by the organizer and cdszone2. Other files skip the AI and go to status 3 (Unknown) |
 | `rules_on` | `true` | Read by cdszone2 |
 | `junk` | `score_min 6, small_size 30000, small_side 200, domain_min 10, seen_min 30` | Junk score thresholds |
 | `learn` | `rule_right_min 3, domain_share_min 0.9, rule_wrong_max 1` | Learn job thresholds. `machine_users` (default `["doc organizer"]`): SSICRM users whose transfers are machine work. Optional `look_back_days` (default 3) sets the CRM window; at most 5000 rows per status and date column are read (`SCAN_LIMIT`), and `transferred_hit_limit` / `removed_hit_limit` in the run counts show the cap was reached |
@@ -130,7 +137,8 @@ JOB=learn DRY_RUN=1 python src/main.py        # read and count only, writes noth
 line with the job name first.
 
 - **compare_with_crm** searches `UnMappedDocument` for status 4 (Transferred) created **or**
-  transferred (`transferredAt`) in the last `look_back_days` and compares each file the organizer knows (`ai` set) with the AI result.
+  transferred (`transferredAt`) in the last `look_back_days` and compares each file the organizer knows with the AI result. A file with no AI answer (it went to
+  Unknown) is learned too: its AI fields count as empty, so its truth is `strong`.
   A different answer is a `strong` truth. The same answer is `strong` when a human transferred it
   (`transferredByName` not in `learn.machine_users`), and `weak` when a machine user transferred it,
   or when nobody is named and the organizer saved it itself (`crm_write.action = "saved"`), so the AI

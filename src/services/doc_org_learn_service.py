@@ -149,6 +149,7 @@ class DocOrgLearnService:
         The search row already holds profileId / liabilityId / category (the CRM has no GET by id: 405);
         a row with no profile and no category is skipped and counted in truth_skipped_empty.
         Strength comes from get_strength; truth.by keeps who transferred (human / machine / unknown).
+        A file with no AI answer (it went to Unknown) is learned too: its AI fields count as empty.
         A truth a human set through the cdszone2 review endpoint is never replaced by the CRM."""
         machines = {clean_id(name) for name in machine_users} - {None}
         rows = {}
@@ -159,7 +160,7 @@ class DocOrgLearnService:
         self.counts["transferred_seen"] += len(rows)
         now = now_utc()
         for chunk in chunks(list(rows), WRITE_BATCH):
-            files = list(self.store.files.find({"_id": {"$in": chunk}, "ai": {"$exists": True}}, {"ai": 1, "truth": 1, "crm_write": 1}))
+            files = list(self.store.files.find({"_id": {"$in": chunk}}, {"ai": 1, "truth": 1, "crm_write": 1}))
             ops = []
             for f in files:
                 row = rows[f["_id"]]

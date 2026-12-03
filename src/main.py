@@ -90,4 +90,4 @@ if __name__ == "__main__":
     # debugpy.listen(("0.0.0.0", 5679))
     # debugpy.wait_for_client()
     register_startup_event()
-    main()
+    sys.exit(main())

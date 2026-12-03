@@ -433,3 +433,12 @@ def test_machine_users_come_from_settings(store):
     row = {**crm_row("p1"), "transferredByName": "Import Bot"}
     assert run(store, FakeCrm({"f1": row})) == 0
     assert store.files.find_one({"_id": "f1"})["truth"]["strength"] == "weak"
+
+
+def test_file_without_ai_answer_is_learned_when_a_human_transfers_it(store, capsys):
+    store.files.insert_one({"_id": "bad1", "stage": "failed", "file": {"name": "memo.docx"},
+                            "crm_write": {"action": "none", "ok": True}})
+    assert run(store, FakeCrm({"bad1": crm_row("P1", "c7")})) == 0
+    truth = store.files.find_one({"_id": "bad1"})["truth"]
+    assert (truth["profile_id"], truth["category_uuid"], truth["strength"]) == ("p1", "c7", "strong")
+    assert truth["verdict"] == "wrong_profile"

@@ -57,6 +57,8 @@ DEFAULT_SETTINGS = {
     "junk_delete_on": False,
     "rules_on": True,
     "workers": 4,
+    # File types (name extension) the AI can read. Other files skip the AI and go to Unknown in the CRM.
+    "read_types": ["pdf", "png", "jpg", "jpeg", "gif", "webp"],
     "rule_version": 0,
     "prompt_version": {"email": "email-v1", "category": "cat-v2"},
     "limits": {"auto_min": 0.90, "sample_min": 0.75, "sample_rate": 0.05},

@@ -10,7 +10,11 @@ PAGE_SIZE = 100
 EMAIL_ORIGIN_TYPE = 4
 PENDING_TITLE = "Pending File"  # used only when the original title is unknown
 LEARN_PAGE_SIZE = 100
-# UnMappedDocument status values the learn job reads
+# UnMappedDocument status values
+UNMAPPED = 0  # in the queue
+PENDING = 1  # the organizer is working on it
+PROCESSED = 2  # done: saved by the organizer, or a low-confidence (review) answer left for a human
+UNKNOWN = 3  # the AI cannot read the file, or every try failed: a human must look at it
 TRANSFERRED = 4  # a human (or the organizer) moved the file to a profile
 REMOVED = 6  # Retention: a human moved the file out of the queue (retentionBy is set)
 
@@ -38,6 +42,8 @@ def read_document_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "title": first_value(row, "title"),
         "profile_id": first_value(row, "profileId"),
         "liability_id": first_value(row, "liabilityId"),
+        "category": first_value(row, "category", "categoryId"),
+        "description": first_value(row, "description"),
     }
 
 
@@ -171,31 +177,42 @@ class SSICRMService:
             return None
         return res.json()
 
-    def set_pending(self, document_id: str, title: Optional[str] = None, profile_id: Optional[str] = None, liability_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Marks an unmapped document as being worked on (status 1).
-        The CRM PUT overwrites every field, so pass the file's own title, profile and liability to keep them."""
-        return self._put_unmapped_status(document_id, 1, title, None, profile_id, liability_id)
+    def read_document(self, document_id: str) -> Optional[Dict[str, Any]]:
+        """The row as it is in the CRM now (read_document_row shape), or None. The CRM has no GET by id,
+        so this searches by documentId."""
+        columns = [{"columnName": "documentId", "search": {"value": document_id, "operator": 0}}]
+        wanted = str(document_id).strip().lower()
+        for row in self.post_search("UnMappedDocument", columns, [], 0, 5):
+            if str(row.get("documentId") or "").strip().lower() == wanted:
+                return read_document_row(row)
+        return None
 
-    def clear_pending(self, document_id: str, title: Optional[str] = None, profile_id: Optional[str] = None, liability_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Puts an unmapped document back in the queue (status 0) with its own title, profile and liability."""
-        return self._put_unmapped_status(document_id, 0, title, "", profile_id, liability_id)
+    def set_pending(self, document_id: str, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Marks an unmapped document as being worked on, keeping the row's own fields."""
+        return self.set_status(document_id, PENDING, row)
 
-    def _put_unmapped_status(self, document_id: str, status: int, title: Optional[str], description: Optional[str], profile_id: Optional[str] = None, liability_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def clear_pending(self, document_id: str, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Puts an unmapped document back in the queue with its own fields."""
+        return self.set_status(document_id, UNMAPPED, row)
+
+    def set_status(self, document_id: str, status: int, row: Dict[str, Any], description: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """The CRM PUT overwrites every field, so the row's own title, profile, liability, category and
+        description (read_document_row shape) are sent back. `description` replaces the row's one when set."""
         self._require_auth()
         headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
         url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}"
         data = {
             "documentId": document_id,
-            "profileId": profile_id,
-            "liabilityId": liability_id,
-            "title": (title or "").strip() or PENDING_TITLE,
-            "category": None,
-            "description": description,
+            "profileId": row.get("profile_id"),
+            "liabilityId": row.get("liability_id"),
+            "title": (row.get("title") or "").strip() or PENDING_TITLE,
+            "category": row.get("category"),
+            "description": self._fit_description(description if description else row.get("description")),
             "status": status,
         }
         res = self.r.put(url, json=data, headers=headers, timeout=60)
         if res.status_code != 200:
-            print(f"Failed to set status {status} for document {document_id}. " f"Status code: {res.status_code}; Body: {res.text[:400]}")
+            print(f"Failed to set status {status} for document {document_id}. Status code: {res.status_code}; Body: {res.text[:400]}")
             return None
         return res.json()
 

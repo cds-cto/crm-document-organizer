@@ -24,6 +24,11 @@ class FakeCrm:
         self.calls = []
         self.titles = []
         self.save_ok = True
+        self.row_status = {}                     # {doc_id: CRM status}; 0 when missing
+        self.categories = {}
+        self.descriptions = {}
+        self.rows_sent = []
+        self.status_descriptions = {}
         self.r = FakeSession()
 
     def make_worker_copy(self):
@@ -36,16 +41,31 @@ class FakeCrm:
                  "liabilityId": self.profiles.get(d, (None, None))[1]} for d, (name, _, _) in self.files.items()]
         return rows[start:start + length]
 
-    def set_pending(self, doc_id, title=None, profile_id=None, liability_id=None):
-        self.calls.append(("set_pending", doc_id))
-        self.pending_profiles.append(("set_pending", doc_id, profile_id, liability_id))
-        self.titles.append(("set_pending", doc_id, title))
+    def read_document(self, doc_id):
+        if doc_id not in self.files:
+            return None
+        profile, liability = self.profiles.get(doc_id, (None, None))
+        return {"file_id": doc_id, "status": self.row_status.get(doc_id, 0), "title": self.titles_on_row.get(doc_id),
+                "profile_id": profile, "liability_id": liability, "category": self.categories.get(doc_id),
+                "description": self.descriptions.get(doc_id)}
+
+    def write_row(self, action, doc_id, row):
+        self.calls.append((action, doc_id))
+        self.pending_profiles.append((action, doc_id, row.get("profile_id"), row.get("liability_id")))
+        self.titles.append((action, doc_id, row.get("title")))
+        self.rows_sent.append((action, doc_id, dict(row)))
+
+    def set_pending(self, doc_id, row):
+        self.write_row("set_pending", doc_id, row)
         return {}
 
-    def clear_pending(self, doc_id, title=None, profile_id=None, liability_id=None):
-        self.calls.append(("clear_pending", doc_id))
-        self.pending_profiles.append(("clear_pending", doc_id, profile_id, liability_id))
-        self.titles.append(("clear_pending", doc_id, title))
+    def clear_pending(self, doc_id, row):
+        self.write_row("clear_pending", doc_id, row)
+        return {}
+
+    def set_status(self, doc_id, status, row, description=None):
+        self.write_row(("status", status), doc_id, row)
+        self.status_descriptions[doc_id] = description
         return {}
 
     def preview_document(self, doc_id):
@@ -167,20 +187,46 @@ def test_live_run_deletes_junk_only_when_switch_is_on(store, files):
     assert store.files.find_one({"_id": "pixel"})["crm_write"]["action"] == "deleted"
 
 
-def test_live_review_route_leaves_document_in_queue(store, files):
-    flow, crm, _ = make_flow(store, {"offer": files["offer"]}, route="review", mode="live")
+def test_live_review_route_moves_row_to_processed_with_ai_description(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review", mode="live")
+    crm.profiles = {"offer": ("P9", "L9")}
+    crm.categories = {"offer": "cat-by-human"}
+    real_classify = cds.classify_file
+
+    def classify_and_write_ai(*args, **kwargs):
+        store.files.update_one({"_id": "offer"}, {"$set": {"ai.description_short": "Offer letter"}})
+        return real_classify(*args, **kwargs)
+
+    cds.classify_file = classify_and_write_ai
     flow.run_once()
-    assert not crm.did("save", "offer")
-    assert crm.did("clear_pending", "offer")
-    assert store.files.find_one({"_id": "offer"})["stage"] == "needs_review"
+    assert not crm.did("save", "offer") and not crm.did("clear_pending", "offer")
+    assert crm.did(("status", 2), "offer")
+    assert crm.status_descriptions["offer"] == "Offer letter"
+    sent = [r for a, d, r in crm.rows_sent if a == ("status", 2)][0]
+    assert (sent["profile_id"], sent["liability_id"], sent["category"]) == ("P9", "L9", "cat-by-human")
+    row = store.files.find_one({"_id": "offer"})
+    assert row["stage"] == "needs_review" and row["crm_write"]["action"] == "processed"
 
 
-def test_shadow_review_route_leaves_document_in_queue(store, files):
-    flow, crm, _ = make_flow(store, {"offer": files["offer"]}, route="review", mode="shadow")
+def test_shadow_review_route_moves_row_to_processed_with_ai_description(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review", mode="shadow")
+    crm.profiles = {"offer": ("P9", "L9")}
+    crm.categories = {"offer": "cat-by-human"}
+    real_classify = cds.classify_file
+
+    def classify_and_write_ai(*args, **kwargs):
+        store.files.update_one({"_id": "offer"}, {"$set": {"ai.description_short": "Offer letter"}})
+        return real_classify(*args, **kwargs)
+
+    cds.classify_file = classify_and_write_ai
     flow.run_once()
-    assert not crm.did("save", "offer")
-    assert crm.did("clear_pending", "offer")
-    assert store.files.find_one({"_id": "offer"})["stage"] == "needs_review"
+    assert not crm.did("save", "offer") and not crm.did("clear_pending", "offer")
+    assert crm.did(("status", 2), "offer")
+    assert crm.status_descriptions["offer"] == "Offer letter"
+    sent = [r for a, d, r in crm.rows_sent if a == ("status", 2)][0]
+    assert (sent["profile_id"], sent["liability_id"], sent["category"]) == ("P9", "L9", "cat-by-human")
+    row = store.files.find_one({"_id": "offer"})
+    assert row["stage"] == "needs_review" and row["crm_write"]["action"] == "processed"
 
 
 def test_failed_save_marks_failed_and_clears_pending(store, files):
@@ -214,7 +260,7 @@ def test_file_cdszone2_cannot_take_is_never_tried_again(store, files, status, pa
     row = store.files.find_one({"_id": "offer"})
     assert row["stage"] == "failed" and row["attempts"] == 5
     assert reason in row["last_error"]
-    assert crm.did("clear_pending", "offer")                 # stays in the CRM queue for a human
+    assert crm.did(("status", 3), "offer") and not crm.did("clear_pending", "offer")   # Unknown, out of the queue
     assert summary["counts"]["bad_file"] == 1 and "failed" not in summary["counts"]
 
     flow.run_once()
@@ -258,7 +304,7 @@ def test_crm_profile_is_sent_as_hint_and_kept_when_ai_finds_none(store, files):
     flow.run_once()
 
     assert cds.profile_hints == {"offer": "p9"}
-    assert ("set_pending", "offer", "p9", "l9") in crm.pending_profiles   # pending does not wipe the profile
+    assert ("set_pending", "offer", "P9", "L9") in crm.pending_profiles   # pending does not wipe the profile
     assert crm.saved["offer"]["profile_id"] == "p9" and crm.saved["offer"]["liability_id"] == "l9"
     assert store.files.find_one({"_id": "offer"})["crm"]["profile_id"] == "p9"
 
@@ -278,7 +324,7 @@ def test_failed_file_goes_back_with_its_crm_profile(store, files):
     crm.save_ok = False
     flow.run_once()
 
-    assert ("clear_pending", "offer", "p9", None) in crm.pending_profiles
+    assert ("clear_pending", "offer", "P9", None) in crm.pending_profiles
 
 
 def test_crm_title_goes_back_on_pending_clear_and_save(store, files):
@@ -364,3 +410,78 @@ def test_sync_reads_at_most_500_files_per_run_by_default(store, monkeypatch):
     flow, crm, _ = make_flow(store, {})
     flow = type(flow)(crm, flow.cds, store, run_minutes=1, fresh_minutes=60, per_doc_sleep_secs=0)
     assert PAGE_SIZE == 100 and flow.sync_max_pages * PAGE_SIZE == 500
+
+
+def test_pending_and_clear_keep_category_and_description_of_the_row(store, files):
+    flow, crm, _ = make_flow(store, {"offer": files["offer"]})
+    crm.categories = {"offer": "cat-by-human"}
+    crm.descriptions = {"offer": "note by human"}
+    crm.save_ok = False
+    flow.run_once()
+    for action in ("set_pending", "clear_pending"):
+        sent = [r for a, d, r in crm.rows_sent if a == action][0]
+        assert sent["category"] == "cat-by-human" and sent["description"] == "note by human"
+
+
+def test_last_try_moves_row_to_unknown(store, files):
+    flow, crm, _ = make_flow(store, {"offer": files["offer"]})
+    crm.save_ok = False
+    for _ in range(4):
+        flow.run_once()
+    assert crm.calls.count(("clear_pending", "offer")) == 4 and not crm.did(("status", 3), "offer")
+    flow.run_once()
+    assert crm.did(("status", 3), "offer") and crm.calls.count(("clear_pending", "offer")) == 4
+    assert store.files.find_one({"_id": "offer"})["attempts"] == 5
+
+
+def test_file_type_not_in_read_types_skips_ai_and_goes_to_unknown(store, files):
+    flow, crm, cds = make_flow(store, {"memo": ("memo.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK")})
+    summary = flow.run_once()
+    assert cds.file_calls == []
+    assert crm.did(("status", 3), "memo")
+    row = store.files.find_one({"_id": "memo"})
+    assert row["attempts"] == 5 and "read_types" in row["last_error"]
+    assert summary["counts"]["bad_file"] == 1
+
+
+def test_read_types_come_from_settings(store, files):
+    flow, crm, cds = make_flow(store, {"memo": ("memo.DOCX", "application/msword", b"PK")})
+    store.system.update_one({"_id": "settings"}, {"$set": {"read_types": ["pdf", ".docx"]}})
+    flow.run_once()
+    assert cds.file_calls == ["memo"]
+
+
+def test_row_no_longer_in_queue_is_left_alone(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    real_sync = flow.sync_all
+
+    def sync_then_human_takes_it(deadline, counts):
+        out = real_sync(deadline, counts)
+        crm.row_status["offer"] = 4
+        return out
+
+    flow.sync_all = sync_then_human_takes_it
+    summary = flow.run_once()
+    assert crm.calls == [] and cds.file_calls == []
+    assert summary["counts"]["skipped_not_in_queue"] == 1
+
+
+def test_set_status_sends_row_fields_and_replaces_description_only_when_given():
+    from services import crm_service
+    sent = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {}
+
+    crm = crm_service.SSICRMService()
+    crm.token = "t"
+    crm.r.put = lambda url, json, headers, timeout: sent.append(json) or FakeResponse()
+    row = {"title": "Bank.pdf", "profile_id": "P1", "liability_id": "L1", "category": "c1", "description": "by human"}
+    crm.set_pending("d1", row)
+    crm.set_status("d1", crm_service.PROCESSED, row, description="by ai")
+    assert sent[0] == {"documentId": "d1", "profileId": "P1", "liabilityId": "L1", "title": "Bank.pdf",
+                       "category": "c1", "description": "by human", "status": 1}
+    assert sent[1]["description"] == "by ai" and sent[1]["status"] == 2 and sent[1]["category"] == "c1"
