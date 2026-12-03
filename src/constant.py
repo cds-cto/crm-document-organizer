@@ -16,12 +16,11 @@ class GCP_SECRET:
         GCP_SECRET_VALUE = None
 
 
-# ********** App Settings (not secret) **********
+# ********** App Settings (not secret, production) **********
 class APP_SETTING:
     SSICRM_URL = "https://ssiapi.com/api"  # production
     # SSICRM_URL = "https://ssi-crm.com/api"  # Staging
-
+    CDS_V2_URL = "https://api.cdszone2.com/api/organizer/v2"
+    # CDS_V2_URL = "http://host.docker.internal:80/api/organizer/v2"  # local cdszone2 seen from the organizer container
     MONGO_DB = "cts-database"
-    # CDS_V2_URL = "http://host.docker.internal:80/api/organizer/v2" # local cdszone2 seen from the organizer container
-    CDS_V2_URL = "https://api.cdszone2.com/api/organizer/v2"  # production
     DOC_ORG_PREFIX = "crm-doc-organizer-"  # same as cdszone2 [DOC_ORG] collection_prefix

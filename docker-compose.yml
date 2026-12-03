@@ -17,16 +17,16 @@ services:
       - GOOGLE_APPLICATION_CREDENTIALS=/code/crm-document-organizer-gcp-secret.json
     # dns:
     #   - 8.8.8.8
-    networks:
-      - default
-      - cdszone2 # reach the local cdszone2 container by its name: http://cdszone2.1:80
+    # networks:
+    #   - default
+    #   - cdszone2 # reach the local cdszone2 container by its name: http://cdszone2.1:80
 
     # no restart policy: container exits when the flow finishes
 
-networks:
-  cdszone2:
-    external: true
-    name: cdszone2_default # created by the cdszone2 compose project; start it first
+# networks:
+#   cdszone2:
+#     external: true
+#     name: cdszone2_default # created by the cdszone2 compose project; start it first
 
 
 # detach mode + rebuild : docker compose up --build -d
