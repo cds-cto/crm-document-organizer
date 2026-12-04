@@ -1,7 +1,9 @@
 import io
 import json
+import os
 
 import pytest
+from PIL import Image
 
 from conftest import image_bytes, pdf_bytes
 from services.cdszone_services import CDSZone2Service
@@ -136,11 +138,11 @@ def make_flow(store, files, route="auto", mode="live", junk_delete_on=False, wor
     return flow, crm, cds
 
 
-def mark_hash_junk(store, data: bytes):
+def mark_hash_junk(store, data: bytes, set_by="human"):
     import hashlib
     sha = hashlib.sha256(data).hexdigest()
     store.rules.insert_one({"_id": f"file_hash:{sha}:kind", "key_type": "file_hash", "key_value": sha,
-                            "target": {"type": "kind", "value": "junk"}, "status": "active", "set_by": "human"})
+                            "target": {"type": "kind", "value": "junk"}, "status": "active", "set_by": set_by})
 
 
 @pytest.fixture
@@ -782,14 +784,40 @@ def test_profile_only_answer_in_a_liability_category_is_never_transferred(store,
     assert crm.saved["offer"]["status"] == 3 and crm.saved["offer"]["description"] == "[REVIEW] no liability found."
 
 
+def real_photo(size=(180, 180)) -> bytes:
+    buf = io.BytesIO()
+    Image.frombytes("RGB", size, os.urandom(size[0] * size[1] * 3)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_small_logo_is_junk_without_a_rule_and_skips_the_ai(store, files):
+    flow, crm, cds = make_flow(store, {"logo": ("logo.png", "image/png", image_bytes("PNG", size=(150, 60)))})
+    summary = flow.run_once()
+    assert cds.file_calls == []
+    row = store.files.find_one({"_id": "logo"})
+    assert row["stage"] == "junk_removed" and row["check"]["verdict"] == "junk"
+    assert summary["counts"]["junk"] == 1
+
+
+def test_learned_junk_rule_drops_only_types_the_ai_cannot_read(store, files):
+    photo = real_photo((400, 300))
+    invite = b"BEGIN:VCALENDAR" * 4000
+    mark_hash_junk(store, photo, set_by="learner")
+    mark_hash_junk(store, invite, set_by="learner")
+    flow, crm, cds = make_flow(store, {"photo": ("photo.png", "image/png", photo), "invite": ("invite.ics", "text/calendar", invite)})
+    flow.run_once()
+    assert cds.file_calls == ["photo"]
+    assert store.files.find_one({"_id": "invite"})["check"]["reasons"] == ["hash_rule_learned"]
+    assert store.files.find_one({"_id": "photo"})["check"]["verdict"] == "needed"
+
+
 def test_unsure_file_skips_the_ai_and_goes_to_unknown(store, files):
-    logo = image_bytes("PNG", size=(120, 40))
-    flow, crm, cds = make_flow(store, {"logo": ("logo.png", "image/png", logo)})
+    flow, crm, cds = make_flow(store, {"logo": ("image001.png", "image/png", real_photo())})
     store.system.update_one({"_id": "settings"}, {"$set": {"junk.score_min": 3}})
     summary = flow.run_once()
     assert cds.file_calls == []
     assert crm.did(("status", 3), "logo") and not crm.did("clear_pending", "logo")
-    assert crm.status_descriptions["logo"].startswith("Doc Organizer: looks like junk (small_size, small_image")
+    assert crm.status_descriptions["logo"].startswith("Doc Organizer: looks like junk (small_image, auto_name")
     row = store.files.find_one({"_id": "logo"})
     assert row["stage"] == "needs_review" and row["check"]["verdict"] == "unsure"
     assert summary["counts"]["unsure"] == 1
@@ -799,7 +827,7 @@ def test_unsure_file_skips_the_ai_and_goes_to_unknown(store, files):
 
 
 def test_unsure_file_keeps_a_human_description(store, files):
-    flow, crm, cds = make_flow(store, {"logo": ("logo.png", "image/png", image_bytes("PNG", size=(120, 40)))})
+    flow, crm, cds = make_flow(store, {"logo": ("image001.png", "image/png", real_photo())})
     store.system.update_one({"_id": "settings"}, {"$set": {"junk.score_min": 3}})
     crm.descriptions = {"logo": "note by human"}
     flow.run_once()

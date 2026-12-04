@@ -12,7 +12,7 @@ from doc_org_fields import AUTO_SAMPLE, DOC_MIMES, JUNK, JUNK_REMOVED, NEEDS_REV
 from services.cdszone_services import CDSZone2Service
 from services.crm_service import PAGE_SIZE, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, ShadowCRM, SSICRMService, read_document_row
 from services.doc_org_store import MAX_ATTEMPTS, DocOrgStore, now_utc
-from services.junk_file_service import check_file, get_file_info
+from services.junk_file_service import check_file, get_file_info, get_file_type, is_read_type
 
 URL_TEXT = re.compile(r"https?://\S+")
 
@@ -20,11 +20,6 @@ URL_TEXT = re.compile(r"https?://\S+")
 def short_error(error: Exception) -> str:
     """Type + message, with URLs (signed download links) removed. Never a payload."""
     return f"{type(error).__name__}: {URL_TEXT.sub('<url>', str(error))}"[:300]
-
-
-def get_file_type(file_name: Optional[str]) -> str:
-    name = str(file_name or "")
-    return name.rsplit(".", 1)[-1].strip().lower() if "." in name else ""
 
 
 OTHER_CLIENT = "AI suggests another client"
@@ -295,7 +290,7 @@ class DocOrgFlow:
             if info["mime"] not in DOC_MIMES:
                 sender_domain = (file_doc.get("keys") or {}).get("sender_domain")
                 hash_rule = self.store.count_hash(info, sender_domain, file_id) if first_time else self.store.get_hash_rule(info["sha256"])
-            check = check_file(info, hash_rule, settings["junk"])
+            check = check_file(info, hash_rule, settings["junk"], settings.get("read_types") or ())
             line["verdict"] = check["verdict"]
             counts.add(check["verdict"])
             self.store.save_check(file_id, info, check)
@@ -391,9 +386,8 @@ class DocOrgFlow:
         as a hint. Every route writes the AI title / category, and the profile / liability from
         keep_crm_profile; a field the AI left empty keeps the row's own value. pick_crm_status sets the
         status and the tag put in front of the AI description ([REVIEW] / [SAMPLE] / the no-match reason)."""
-        file_type = get_file_type(info["name"])
-        if file_type not in {get_file_type(f".{t}") for t in settings.get("read_types") or ()}:
-            raise BadFile(f"file type '.{file_type}' not in read_types", BAD_FILE_NOTE)
+        if not is_read_type(info["name"], settings.get("read_types") or ()):
+            raise BadFile(f"file type '.{get_file_type(info['name'])}' not in read_types", BAD_FILE_NOTE)
         crm_profile, crm_liability = clean_id(row.get("profile_id")), clean_id(row.get("liability_id"))
         self.store.set_stage(file_id, SENT_TO_AI)
         status, payload = cds.classify_file(file_buf, info["name"], mime_type, file_id, mail_id, profile_id=crm_profile)

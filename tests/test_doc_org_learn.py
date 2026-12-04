@@ -148,25 +148,40 @@ def test_human_rule_wins_a_race_with_the_learner(store):
     assert store.rules.find_one({"_id": human["_id"]}) == human
 
 
-def test_busy_unsure_hash_becomes_junk_candidate_only(store):
-    rule_id = f"file_hash:{SHA}:kind"
-    store.rules.insert_one(
-        {
-            "_id": rule_id,
-            "key_type": "file_hash",
-            "key_value": SHA,
-            "status": "candidate",
-            "set_by": "learner",
-            "target": {"type": "kind", "value": "unknown"},
-            "seen": {"files": 40, "domains": [f"d{i}.com" for i in range(12)]},
-        }
-    )
+def busy_hash(store, sha, files=40):
+    return hash_rule(store, f"file_hash:{sha}:kind", [], seen={"files": files})
+
+
+def test_hash_seen_often_and_never_kept_becomes_junk_candidate_only(store, capsys):
+    busy_hash(store, "a" * 64)
     for n in range(3):
-        store.files.insert_one({"_id": f"g{n}", "file": {"sha256": SHA, "mime": "image/gif"}, "check": {"verdict": "unsure"}})
+        store.files.insert_one({"_id": f"g{n}", "file": {"sha256": "a" * 64, "mime": "image/png"}, "check": {"verdict": "needed"}})
     run(store)
-    rule = store.rules.find_one({"_id": rule_id})
-    assert rule["target"]["value"] == "junk" and rule["status"] == "candidate"
-    assert rule["seen"]["domain_count"] == 12
+    rule = store.rules.find_one({"_id": f"file_hash:{'a' * 64}:kind"})
+    assert rule["target"]["value"] == "junk" and rule["status"] == "candidate" and rule["set_by"] == "learner"
+    assert last_event(capsys)["counts"]["hash_junk_candidates"] == 1
+
+
+def test_hash_a_person_kept_for_a_client_is_not_a_junk_candidate(store):
+    busy_hash(store, "b" * 64)
+    store.files.insert_one({"_id": "kept", "file": {"sha256": "b" * 64}, "truth": {"profile_id": "p1"}})
+    store.files.insert_one({"_id": "other", "file": {"sha256": "b" * 64}})
+    run(store)
+    assert store.rules.find_one({"_id": f"file_hash:{'b' * 64}:kind"})["target"]["value"] == "unknown"
+
+
+def test_hash_seen_fewer_times_than_seen_min_is_left_alone(store):
+    rule = busy_hash(store, "c" * 64, files=29)
+    run(store)
+    assert store.rules.find_one({"_id": rule["_id"]}) == rule
+
+
+def test_human_hash_rule_is_never_made_a_candidate(store):
+    rule = busy_hash(store, "d" * 64)
+    store.rules.update_one({"_id": rule["_id"]}, {"$set": {"set_by": "human"}})
+    run(store)
+    assert store.rules.find_one({"_id": rule["_id"]})["set_by"] == "human"
+    assert store.rules.find_one({"_id": rule["_id"]})["target"]["value"] == "unknown"
 
 
 def test_same_answer_is_weak_only_when_the_organizer_saved_it(store, capsys):
@@ -189,42 +204,55 @@ def test_search_row_without_profile_or_category_is_skipped(store, capsys):
     assert last_event(capsys)["counts"]["truth_skipped_empty"] == 1
 
 
-def test_removed_file_makes_its_hash_active_junk(store, capsys):
-    plain = hash_rule(store, f"file_hash:{'a' * 64}:kind", ["x1", "r1"])
-    human = hash_rule(store, f"file_hash:{'b' * 64}:kind", ["r2"], set_by="human")
-    active = hash_rule(store, f"file_hash:{'d' * 64}:kind", ["r4"], status="active", target={"type": "kind", "value": "needed"})
-    other = hash_rule(store, f"file_hash:{'e' * 64}:kind", ["x9"])
-    assert run(store, FakeCrm(removed=["R1", "r2", "r4"])) == 0
-
-    rule = store.rules.find_one({"_id": plain["_id"]})
-    assert rule["status"] == "active" and rule["target"] == {"type": "kind", "value": "junk"}
-    assert rule["set_by"] == "learner" and rule["version"] > 0
-    for row in (human, active, other):
-        assert store.rules.find_one({"_id": row["_id"]}) == row
-    counts = last_event(capsys)["counts"]
-    assert counts["removed_seen"] == 3 and counts["hash_junk_from_removed"] == 1
+def add_removed(store, file_id, name, mime, sha):
+    add_file(store, file_id, mime=mime, sha=sha, action="none")
+    store.files.update_one({"_id": file_id}, {"$set": {"file.name": name}})
+    return hash_rule(store, f"file_hash:{sha}:kind", [file_id])
 
 
-def test_removed_file_finds_its_hash_from_the_file_record(store, capsys):
-    sha = "c" * 64
-    rule = hash_rule(store, f"file_hash:{sha}:kind", ["x1", "x2", "x3", "x4", "x5"])
-    add_file(store, "old1", sha=sha, verdict="unsure")
-    assert run(store, FakeCrm(removed=["OLD1"])) == 0
-
+def test_retained_file_the_ai_cannot_read_makes_its_hash_active_junk(store, capsys):
+    rule = add_removed(store, "r1", "invite.ICS", "text/calendar", "a" * 64)
+    assert run(store, FakeCrm(removed=["R1"])) == 0
     saved = store.rules.find_one({"_id": rule["_id"]})
     assert saved["status"] == "active" and saved["target"] == {"type": "kind", "value": "junk"}
-    assert last_event(capsys)["counts"]["hash_junk_from_removed"] == 1
+    assert saved["set_by"] == "learner" and saved["version"] > 0
+    counts = last_event(capsys)["counts"]
+    assert counts["removed_seen"] == 1 and counts["hash_junk_from_removed"] == 1 and counts["removed_read_type"] == 0
 
 
-def test_removed_file_with_hash_already_junk_is_skipped(store, capsys):
-    sha = "9" * 64
-    rule = hash_rule(store, f"file_hash:{sha}:kind", ["j1"], status="active", version=7, target={"type": "kind", "value": "JUNK"})
-    add_file(store, "j2", sha=sha, verdict="junk")
-    assert run(store, FakeCrm(removed=["j1", "J2"])) == 0
-
+@pytest.mark.parametrize("name, mime", [
+    ("photo.JPG", "image/jpeg"),                  # in read_types: staff also retain real client photos
+    ("statement.pdf", "application/pdf"),
+    ("letter.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),  # a document type
+])
+def test_retained_file_of_a_read_type_or_document_never_makes_junk(store, capsys, name, mime):
+    rule = add_removed(store, "r1", name, mime, "b" * 64)
+    assert run(store, FakeCrm(removed=["r1"])) == 0
     assert store.rules.find_one({"_id": rule["_id"]}) == rule
     counts = last_event(capsys)["counts"]
-    assert counts["hash_junk_already"] == 1 and counts["hash_junk_from_removed"] == 0
+    assert counts["removed_read_type"] == 1 and counts["hash_junk_from_removed"] == 0
+
+
+def test_retained_file_follows_read_types_in_settings(store):
+    store.get_settings()
+    store.system.update_one({"_id": "settings"}, {"$set": {"read_types": ["pdf"]}})
+    rule = add_removed(store, "r1", "photo.png", "image/png", "c" * 64)
+    assert run(store, FakeCrm(removed=["r1"])) == 0
+    assert store.rules.find_one({"_id": rule["_id"]})["status"] == "active"
+
+
+def test_retained_file_leaves_human_and_active_rules_alone(store, capsys):
+    human = add_removed(store, "r1", "a.ics", "text/calendar", "d" * 64)
+    store.rules.update_one({"_id": human["_id"]}, {"$set": {"set_by": "human"}})
+    human = store.rules.find_one({"_id": human["_id"]})
+    junk = add_removed(store, "r2", "b.ics", "text/calendar", "e" * 64)
+    store.rules.update_one({"_id": junk["_id"]}, {"$set": {"status": "active", "target.value": "JUNK"}})
+    junk = store.rules.find_one({"_id": junk["_id"]})
+    assert run(store, FakeCrm(removed=["r1", "r2", "not-ours"])) == 0
+    assert store.rules.find_one({"_id": human["_id"]}) == human
+    assert store.rules.find_one({"_id": junk["_id"]}) == junk
+    counts = last_event(capsys)["counts"]
+    assert counts["removed_seen"] == 3 and counts["hash_junk_already"] == 1 and counts["hash_junk_from_removed"] == 0
 
 
 def test_running_twice_is_idempotent(store, three_rights, capsys):
@@ -368,28 +396,23 @@ def test_crm_search_can_filter_by_action_date():
 
 
 def test_old_file_moved_by_a_human_in_the_window_is_learned(store, capsys):
-    """The organizer works the oldest files first: a file created months ago and transferred or
-    removed today must still give truth and junk hashes."""
+    """The organizer works the oldest files first: a file created months ago and transferred
+    today must still give truth."""
     add_file(store, "old-moved", ai_profile="p1", ai_category="c1", action="none")
-    add_file(store, "old-junk", mime="image/png", sha="a" * 64, action="none")
-    hash_rule(store, f"file_hash:{'a' * 64}:kind", ["old-junk"])
-    crm = FakeCrm(late_state={"old-moved": crm_row("p1", category="c2")}, late_removed=["old-junk"])
+    crm = FakeCrm(late_state={"old-moved": crm_row("p1", category="c2")})
 
     assert run(store, crm) == 0
 
     truth = store.files.find_one({"_id": "old-moved"})["truth"]
     assert truth["category_uuid"] == "c2" and truth["verdict"] == "wrong_category" and truth["strength"] == "strong"
-    rule = store.rules.find_one({"_id": f"file_hash:{'a' * 64}:kind"})
-    assert rule["status"] == "active" and rule["target"]["value"] == "junk"
-    counts = last_event(capsys)["counts"]
-    assert counts["transferred_seen"] == 1 and counts["removed_seen"] == 1
+    assert last_event(capsys)["counts"]["transferred_seen"] == 1
 
 
 def test_row_found_by_both_dates_is_counted_once(store, capsys):
     add_file(store, "both", ai_profile="p1")
-    assert run(store, FakeCrm({"both": crm_row("p1")}, removed=["gone"])) == 0
+    assert run(store, FakeCrm({"both": crm_row("p1")})) == 0
     counts = last_event(capsys)["counts"]
-    assert counts["transferred_seen"] == 1 and counts["removed_seen"] == 1 and counts["truth_added"] == 1
+    assert counts["transferred_seen"] == 1 and counts["truth_added"] == 1
 
 
 def test_learn_reads_up_to_5000_rows_per_status(store, capsys):
@@ -405,12 +428,11 @@ def test_learn_fails_when_a_status_hits_the_limit_but_keeps_what_it_read(store, 
 
     monkeypatch.setattr(doc_org_learn_service, "SCAN_LIMIT", 2)
     add_file(store, "d1", ai_profile="p1")
-    crm = FakeCrm(state={"d1": crm_row("p1"), "d2": crm_row("p1")}, removed=["r1"])
+    crm = FakeCrm(state={"d1": crm_row("p1"), "d2": crm_row("p1")})
     assert run(store, crm) == 1
     event = last_event(capsys)
     assert event["ok"] is False and "transferred_hit_limit" in event["error"]
     assert event["counts"]["transferred_hit_limit"] == 1
-    assert "removed_hit_limit" not in event["counts"]
     assert store.files.find_one({"_id": "d1"})["truth"]["profile_id"] == "p1"   # learned before failing
 
 

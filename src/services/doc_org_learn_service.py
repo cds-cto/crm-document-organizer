@@ -8,23 +8,23 @@ from doc_org_fields import (
     ACTIVE,
     BY_HUMAN,
     CANDIDATE,
+    DOC_MIMES,
     DISABLED,
     JUNK,
     MAX_DOMAINS,
     MAX_HISTORY,
-    UNSURE,
     clean_id,
     make_rule_id,
 )
 from services.crm_service import PROCESSED, REMOVED, TRANSFERRED, read_document_row, read_document_state
 from services.doc_org_store import DocOrgStore, now_utc
+from services.junk_file_service import is_read_type
 
 LOOK_BACK_DAYS = 3
 TRUTH_FIELDS = ("profile_id", "liability_id", "category_uuid")
 WRONG_VERDICT = {"category": "wrong_category"}
 SCAN_LIMIT = 5000  # most CRM rows read per status per learn run, oldest first
 WRITE_BATCH = 500
-UNSURE_SHARE_MIN = 0.5
 FROM_REVIEW = "review_api"
 BY_HUMAN_TRANSFER, BY_MACHINE, BY_UNKNOWN = "human", "machine", "unknown"
 FROM_TRANSFERRED, FROM_EDITED = "crm_transferred", "crm_edited"
@@ -100,7 +100,7 @@ def read_path(doc: dict, path: str):
 
 class DocOrgLearnService:
     """Nightly learning from the last LOOK_BACK_DAYS of the CRM queue:
-    Transferred files -> truth -> memory labels -> sender domain rules; Removed files -> junk hashes. No LLM.
+    Transferred files -> truth -> memory labels -> sender domain rules; Removed files the AI cannot read -> junk hashes; busy hashes -> junk candidates. No LLM.
     Every step is idempotent, so a crash midway is fixed by the next run.
     The learner never changes a rule a human set (set_by = "human")."""
 
@@ -121,6 +121,7 @@ class DocOrgLearnService:
             "rules_disabled": 0,
             "hash_junk_candidates": 0,
             "removed_seen": 0,
+            "removed_read_type": 0,
             "hash_junk_from_removed": 0,
             "hash_junk_already": 0,
         }
@@ -292,21 +293,28 @@ class DocOrgLearnService:
 
     # ------------------ 4. hash kinds ------------------
     def update_hash_kinds(self, settings: dict, start_at, end_at):
-        self.junk_removed_hashes(start_at, end_at)
+        self.junk_removed_hashes(start_at, end_at, settings.get("read_types") or ())
         self.propose_junk_hashes(settings["junk"])
         self.tidy_hash_domains()
 
-    def junk_removed_hashes(self, start_at, end_at):
-        """A file a human removed in the window makes its hash rule active junk. A hash that is already
-        active junk is skipped (counted as hash_junk_already); other active rules and rules a human set are
-        left alone. The hash comes from the file's own record; example_file_ids keeps only the last few files
-        per hash, so it is only a fallback."""
+    def junk_removed_hashes(self, start_at, end_at, read_types):
+        """A file a human moved to Retention in the window makes its hash rule active junk, but only when its
+        type is not in read_types and not a document type (DOC_MIMES): staff also retain real client photos and
+        PDFs (duplicates), so those are skipped (removed_read_type). The hash and type come from the file's own
+        record. A hash that is already active junk is counted as hash_junk_already; other active rules and
+        rules a human set are left alone."""
         ids = {clean_id(read_document_row(row)["file_id"]) for row in self.read_crm_rows(REMOVED, "removed", start_at, end_at)} - {None}
         self.counts["removed_seen"] += len(ids)
         for chunk in chunks(sorted(ids), WRITE_BATCH):
-            rule_ids = [make_rule_id("file_hash", sha, "kind") for sha in {clean_id((f.get("file") or {}).get("sha256")) for f in self.store.files.find({"_id": {"$in": chunk}}, {"file.sha256": 1})} - {None}]
-            rules = list(self.store.rules.find({"$or": [{"_id": {"$in": rule_ids}}, {"seen.example_file_ids": {"$in": chunk}}], "key_type": "file_hash", "set_by": {"$ne": BY_HUMAN}}))
-            for rule in rules:
+            shas = set()
+            for f in self.store.files.find({"_id": {"$in": chunk}}, {"file.sha256": 1, "file.name": 1, "file.mime": 1}):
+                file = f.get("file") or {}
+                if file.get("mime") in DOC_MIMES or is_read_type(file.get("name"), read_types):
+                    self.counts["removed_read_type"] += 1
+                    continue
+                shas.add(clean_id(file.get("sha256")))
+            rule_ids = [make_rule_id("file_hash", sha, "kind") for sha in shas - {None}]
+            for rule in self.store.rules.find({"_id": {"$in": rule_ids}, "key_type": "file_hash", "set_by": {"$ne": BY_HUMAN}}):
                 if str(rule.get("status") or "").lower() == ACTIVE:
                     if str((rule.get("target") or {}).get("value") or "").lower() == JUNK:
                         self.counts["hash_junk_already"] += 1
@@ -315,26 +323,20 @@ class DocOrgLearnService:
                     self.counts["hash_junk_from_removed"] += 1
 
     def propose_junk_hashes(self, junk_limits: dict):
-        """Busy hashes seen from many senders and mostly 'unsure' become junk candidates for a human."""
-        rows = list(self.store.rules.find({"key_type": "file_hash", "target.type": "kind", "target.value": "unknown", "status": CANDIDATE, "set_by": {"$ne": BY_HUMAN}, "seen.files": {"$gte": junk_limits["seen_min"]}}))
+        """The same bytes seen at least seen_min times, and never kept for a client (no file with that hash has a
+        truth profile), become a junk candidate for a person to approve. Never active junk by itself."""
         busy = {}
-        for rule in rows:
-            seen = rule.get("seen") or {}
-            if max(int(seen.get("domain_count") or 0), len(seen.get("domains") or [])) >= junk_limits["domain_min"]:
-                busy[clean_id(rule["key_value"])] = rule["_id"]
+        for rule in self.store.rules.find({"key_type": "file_hash", "target.type": "kind", "target.value": "unknown", "status": CANDIDATE,
+                                           "set_by": {"$ne": BY_HUMAN}, "seen.files": {"$gte": junk_limits["seen_min"]}}, {"key_value": 1}):
+            sha = clean_id(rule.get("key_value"))
+            if sha:
+                busy[sha] = rule["_id"]
         if not busy:
             return
-        verdicts: Dict[str, Dict[str, int]] = {}
-        pipeline = [{"$match": {"file.sha256": {"$in": list(busy)}}}, {"$group": {"_id": {"sha": "$file.sha256", "verdict": "$check.verdict"}, "n": {"$sum": 1}}}]
-        for row in self.store.files.aggregate(pipeline, allowDiskUse=True):
-            verdicts.setdefault(clean_id(row["_id"]["sha"]), {})[str(row["_id"].get("verdict") or "")] = row["n"]
+        kept = {clean_id(sha) for sha in self.store.files.distinct("file.sha256", {"file.sha256": {"$in": list(busy)}, "truth.profile_id": {"$nin": [None, ""]}})}
         now = now_utc()
-        ops = []
-        for sha, rule_id in busy.items():
-            counts = verdicts.get(sha) or {}
-            total = sum(counts.values())
-            if total and counts.get(UNSURE, 0) / total >= UNSURE_SHARE_MIN:
-                ops.append(UpdateOne({"_id": rule_id, "set_by": {"$ne": BY_HUMAN}, "target.value": "unknown"}, {"$set": {"target.value": JUNK, "status": CANDIDATE, "set_at": now, "updated_at": now}}))
+        ops = [UpdateOne({"_id": rule_id, "set_by": {"$ne": BY_HUMAN}, "target.value": "unknown"}, {"$set": {"target.value": JUNK, "status": CANDIDATE, "set_at": now, "updated_at": now}})
+               for sha, rule_id in busy.items() if sha not in kept]
         self.write(self.store.rules, ops)
         self.counts["hash_junk_candidates"] += len(ops)
 

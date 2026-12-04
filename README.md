@@ -36,7 +36,7 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
         set CRM pending (every status PUT sends back the row's own title / profile / liability /
         category / description, because the CRM PUT overwrites every field)
         preview -> download -> sha256 + size / image size / pdf pages
-        junk check (hash rule + score, no AI)
+        junk check (small image or a person's hash rule, then score; no AI)
           junk          -> junk_delete_on: DELETE in SSICRM (live only) | off: record only
           unsure        -> no AI call: status 3 (Unknown), stage needs_review, the junk reasons in the
                            description when it is empty ("Doc Organizer: looks like junk (...)")
@@ -65,7 +65,8 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
 learn job (every day at 12 AM PST, JOB=learn python src/main.py)
         CRM status 2 (Processed) modified in the last 3 days (modifiedAt) and changed by a person after the organizer wrote it -> truth
         CRM status 4 (Transferred), created or transferred in the last 3 days, oldest 5000 -> truth | label_memory | make_rules
-        CRM status 6 (Retention), created or retained in the last 3 days, oldest 5000 -> hash rules -> active junk | update_hash_kinds
+        CRM status 6 (Retention), created or retained in the last 3 days, oldest 5000, type not in read_types -> hash rules -> active junk | update_hash_kinds
+        hash rules seen >= seen_min times, never kept for a client -> junk candidates for a person | update_hash_kinds
         JOB=golden_check (weekly): POST /golden/guess per golden file, compared with truth.category_uuid
         (else memory.label.category_uuid) -> accuracy in the job log
 ```
@@ -102,12 +103,20 @@ Runs in the organizer, never calls an LLM (`src/services/junk_file_service.py`):
   `src/doc_org_fields.py`: pdf, doc, docx, xls, xlsx, tif). Being the only file of an email does
   not protect a file: an email can hold nothing but junk. The learn job never marks a hash as `needed`: two client files are
   almost never byte-for-byte the same, so hash rules only record junk.
-- A file is **junk** only when the rule `file_hash:<sha256>:kind` is `active` with target `junk`.
-  It becomes `active` when a human sets it, or when the learn job sees a file with that hash
-  removed in SSICRM (status 6, Retention).
+- A file is **junk** (no AI call) when:
+  - it is a **small image**: the longest side is under `settings.junk.small_side` (200 px) **and** the
+    file is under `settings.junk.small_size` (30 KB). Logos, tracking pixels and icons. Both must hold, so
+    a small but real photo (big file) stays `needed`. An image the check cannot open is never small; or
+  - the rule `file_hash:<sha256>:kind` is `active` with target `junk` and `set_by = "human"`
+    (cdszone2 `POST /review/junk-files`); or
+  - that rule is `active` junk made by the learn job (from Retention, see below) **and** this file's name
+    extension is not in `settings.read_types`. A learned rule never makes a pdf or an image junk.
 - Otherwise a score (small size, small image, auto name like `image001.png`, many sender domains,
   seen often) gives `unsure` at `settings.junk.score_min` or more, else `needed`. Only `needed` goes
   to cdszone2; an `unsure` file goes to status 3 for a person, so the AI is not paid for it.
+- Retention (status 6) teaches junk only for types the AI cannot read (not in `read_types`, not a
+  document type): staff also retain real client photos and PDFs (duplicates), so learning those
+  would hide real files of other clients.
 
 Each non-document file bumps the counters on its hash rule (`seen.files`, `seen.domains`), which
 the learn job uses to propose junk candidates.
@@ -153,7 +162,7 @@ Read at the start of every run; created with these defaults when missing:
 | `workers` | `4` | Parallel workers in Pass 2 |
 | `read_types` | `pdf, png, jpg, jpeg, gif, webp` | File name extensions the AI can read, read by the organizer and cdszone2. Other files skip the AI and go to status 3 (Unknown) |
 | `rules_on` | `true` | Read by cdszone2 |
-| `junk` | `score_min 6, small_size 30000, small_side 200, domain_min 10, seen_min 30` | Junk score thresholds |
+| `junk` | `score_min 6, small_size 30000, small_side 200, domain_min 10, seen_min 30` | `small_side` (px) and `small_size` (bytes) make the small-image junk rule; `seen_min` is the count for a junk candidate; the rest are `unsure` score thresholds |
 | `learn` | `rule_right_min 3, domain_share_min 0.9, rule_wrong_max 1` | Learn job thresholds. `machine_users` (default `["doc organizer"]`): SSICRM users whose transfers are machine work. Optional `look_back_days` (default 3) sets the CRM window; at most 5000 rows per status and date column are read (`SCAN_LIMIT`). When a search hits the cap, the run still learns what it read, shows `edited_hit_limit` / `transferred_hit_limit` / `removed_hit_limit` in the counts and exits 1 |
 | `rule_version` | `0` | Bumped on every rule status change |
 
@@ -194,10 +203,14 @@ line with the job name first.
   email, so cdszone2 looks the sender's active profile up in SQL on every email.
   Today this step finds nothing: nobody writes `files.keys.sender_domain` (see above), so no domain
   rule is made until the email project writes it.
-- **update_hash_kinds** only records junk. It searches status 6 (Retention: a human moved the file out of the queue) created or retained (`retentionAt`) in the same window and
-  sets every non-active hash rule whose `seen.example_file_ids` holds a removed id to `active` +
-  `junk`, except rules set by a human. Then it proposes busy, mostly-`unsure` hashes as junk
-  **candidates**.
+- **update_hash_kinds** searches status 6 (Retention) created or retained (`retentionAt`) in the window.
+  A retained file whose name extension is not in `settings.read_types` and whose MIME type is not a
+  document type makes its non-active hash rule `active` + `junk` (`hash_junk_from_removed`), except
+  rules set by a human. Retained files of a read type or document type are skipped and counted in
+  `removed_read_type`. The organizer uses such a learned rule only for files whose type is also not in
+  `read_types`. Then a hash seen `seen_min` (30) times or more whose bytes were never kept for a client
+  (no file with that hash has `truth.profile_id`) becomes a junk **candidate** (`hash_junk_candidates`)
+  for a person to approve through cdszone2.
 - The learner never changes a rule with `set_by = "human"`.
 - The code does not check the clock: the scheduler decides when a job runs. Schedule
   `JOB=learn` with cron `0 0 * * *` in time zone `America/Los_Angeles` (12 AM Pacific; it follows
