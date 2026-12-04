@@ -16,7 +16,7 @@ from doc_org_fields import (
     clean_id,
     make_rule_id,
 )
-from services.crm_service import PROCESSED, REMOVED, TRANSFERRED, read_document_row, read_document_state
+from services.crm_service import REMOVED, TRANSFERRED, read_document_row, read_document_state
 from services.doc_org_store import DocOrgStore, now_utc
 from services.junk_file_service import is_read_type
 
@@ -27,24 +27,9 @@ SCAN_LIMIT = 5000  # most CRM rows read per status per learn run, oldest first
 WRITE_BATCH = 500
 FROM_REVIEW = "review_api"
 BY_HUMAN_TRANSFER, BY_MACHINE, BY_UNKNOWN = "human", "machine", "unknown"
-FROM_TRANSFERRED, FROM_EDITED = "crm_transferred", "crm_edited"
+FROM_TRANSFERRED = "crm_transferred"
 # CRM column that holds when a human moved the row to this status
 ACTION_DATE_COLUMN = {TRANSFERRED: "transferredAt", REMOVED: "retentionAt"}
-
-
-def is_edited_by_person(f: dict, truth: dict) -> bool:
-    """A Processed (status 2) row a person changed after the organizer wrote it. The search row has no
-    modifiedByName, so this compares with crm_write: the organizer left the row at another status (only a
-    person moves it to 2), or it saved other profile / liability / category values. A row the organizer
-    never wrote (no crm_write.status) is not counted: v1 or a person may have set it before v2 saw it."""
-    crm_write = f.get("crm_write") or {}
-    status = crm_write.get("status")
-    if status is None:
-        return False
-    if str(status).strip() != str(PROCESSED):
-        return True
-    saved = crm_write.get("saved") or {}
-    return any(clean_id(saved.get(k)) != truth[k] for k in TRUTH_FIELDS)
 
 
 class ScanLimitHit(RuntimeError):
@@ -112,7 +97,6 @@ class DocOrgLearnService:
         self.per_item_sleep_secs = per_item_sleep_secs
         self.counts: Dict[str, int] = {
             "transferred_seen": 0,
-            "edited_seen": 0,
             "truth_added": 0,
             "truth_kept_review": 0,
             "truth_skipped_empty": 0,
@@ -170,9 +154,9 @@ class DocOrgLearnService:
 
     # ------------------ 1. truth from the CRM ------------------
     def compare_with_crm(self, start_at, end_at, machine_users: Iterable[str] = ()) -> int:
-        """Files transferred in the window, and Processed (status 2) rows modified in the window (modifiedAt)
-        that a person changed after the organizer wrote them (is_edited_by_person), are compared with what
-        the AI chose. A row found both ways counts as transferred.
+        """Files transferred (status 4) in the window, found by transferredAt only, are compared with what
+        the AI chose. The window is the last look_back_days before the run started. The CRM cannot filter
+        by modifiedAt, so a Processed (status 2) row a person changed is learned once it is transferred.
         The search row already holds profileId / liabilityId / category (the CRM has no GET by id: 405);
         a row with no profile and no category is skipped and counted in truth_skipped_empty.
         Strength comes from get_strength; truth.by keeps who transferred (human / machine / unknown).
@@ -180,18 +164,11 @@ class DocOrgLearnService:
         A truth a human set through the cdszone2 review endpoint is never replaced by the CRM."""
         machines = {clean_id(name) for name in machine_users} - {None}
         rows: Dict[str, dict] = {}
-        for row in self.read_crm_rows(PROCESSED, "edited", start_at, end_at, ("modifiedAt",)):
-            state = read_document_state(row)
-            file_id = clean_id(read_document_row(row)["file_id"])
-            if file_id and str(state.get("status") or "").strip() == str(PROCESSED):
-                rows[file_id] = {**state, "source": FROM_EDITED}
-        transferred = 0
-        for row in self.read_crm_rows(TRANSFERRED, "transferred", start_at, end_at):
+        for row in self.read_crm_rows(TRANSFERRED, "transferred", start_at, end_at, (ACTION_DATE_COLUMN[TRANSFERRED],)):
             file_id = clean_id(read_document_row(row)["file_id"])
             if file_id:
-                rows[file_id] = {**read_document_state(row), "source": FROM_TRANSFERRED}
-                transferred += 1
-        self.counts["transferred_seen"] += transferred
+                rows[file_id] = read_document_state(row)
+        self.counts["transferred_seen"] += len(rows)
         now = now_utc()
         for chunk in chunks(list(rows), WRITE_BATCH):
             files = list(self.store.files.find({"_id": {"$in": chunk}}, {"ai": 1, "truth": 1, "crm_write": 1}))
@@ -202,22 +179,16 @@ class DocOrgLearnService:
                     self.counts["truth_skipped_empty"] += 1
                     continue
                 truth = {"profile_id": clean_id(row.get("profile_id")), "liability_id": clean_id(row.get("liability_id")), "category_uuid": clean_id(row.get("category"))}
-                if row["source"] == FROM_EDITED:
-                    if not is_edited_by_person(f, truth):
-                        continue
-                    self.counts["edited_seen"] += 1
-                    by = BY_HUMAN_TRANSFER
-                else:
-                    by = get_transferred_by(row.get("transferred_by"), machines)
+                by = get_transferred_by(row.get("transferred_by"), machines)
                 ai = {k: clean_id((f.get("ai") or {}).get(k)) for k in TRUTH_FIELDS}
                 saved_by_organizer = str((f.get("crm_write") or {}).get("action") or "").lower() == "saved"
-                op = self.make_truth_update(f, truth, ai, get_strength(truth, ai, by, saved_by_organizer), by, now, row["source"])
+                op = self.make_truth_update(f, truth, ai, get_strength(truth, ai, by, saved_by_organizer), by, now)
                 if op:
                     ops.append(op)
             self.write(self.store.files, ops)
         return self.counts["truth_added"]
 
-    def make_truth_update(self, f: dict, truth: dict, ai: dict, strength: str, by: str, now, source: str = FROM_TRANSFERRED) -> Optional[UpdateOne]:
+    def make_truth_update(self, f: dict, truth: dict, ai: dict, strength: str, by: str, now) -> Optional[UpdateOne]:
         old = f.get("truth") or {}
         if str(old.get("source") or "").strip().lower() == FROM_REVIEW:
             self.counts["truth_kept_review"] += 1
@@ -227,7 +198,7 @@ class DocOrgLearnService:
         history = list(old.get("history") or [])
         if old:
             history.append({k: v for k, v in old.items() if k != "history"})
-        new_truth = {**truth, "verdict": get_verdict(truth, ai), "strength": strength, "source": source, "by": by, "at": now, "history": history[-MAX_HISTORY:]}
+        new_truth = {**truth, "verdict": get_verdict(truth, ai), "strength": strength, "source": FROM_TRANSFERRED, "by": by, "at": now, "history": history[-MAX_HISTORY:]}
         self.changed_truth[f["_id"]] = new_truth
         self.counts["truth_added"] += 1
         return UpdateOne({"_id": f["_id"]}, {"$set": {"truth": new_truth, "updated_at": now}})

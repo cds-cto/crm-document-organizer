@@ -63,8 +63,7 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
         Review and Unknown rows leave status 0, so they never fill the oldest-first sync pages.
 
 learn job (every day at 12 AM PST, JOB=learn python src/main.py)
-        CRM status 2 (Processed) modified in the last 3 days (modifiedAt) and changed by a person after the organizer wrote it -> truth
-        CRM status 4 (Transferred), created or transferred in the last 3 days, oldest 5000 -> truth | label_memory | make_rules
+        CRM status 4 (Transferred), transferred (transferredAt) in the 3 days before the run, oldest 5000 -> truth | label_memory | make_rules
         CRM status 6 (Retention), created or retained in the last 3 days, oldest 5000, type not in read_types -> hash rules -> active junk | update_hash_kinds
         hash rules seen >= seen_min times, never kept for a client -> junk candidates for a person | update_hash_kinds
         JOB=golden_check (weekly): POST /golden/guess per golden file, compared with truth.category_uuid
@@ -163,7 +162,7 @@ Read at the start of every run; created with these defaults when missing:
 | `read_types` | `pdf, png, jpg, jpeg, gif, webp` | File name extensions the AI can read, read by the organizer and cdszone2. Other files skip the AI and go to status 3 (Unknown) |
 | `rules_on` | `true` | Read by cdszone2 |
 | `junk` | `score_min 6, small_size 30000, small_side 200, domain_min 10, seen_min 30` | `small_side` (px) and `small_size` (bytes) make the small-image junk rule; `seen_min` is the count for a junk candidate; the rest are `unsure` score thresholds |
-| `learn` | `rule_right_min 3, domain_share_min 0.9, rule_wrong_max 1` | Learn job thresholds. `machine_users` (default `["doc organizer"]`): SSICRM users whose transfers are machine work. Optional `look_back_days` (default 3) sets the CRM window; at most 5000 rows per status and date column are read (`SCAN_LIMIT`). When a search hits the cap, the run still learns what it read, shows `edited_hit_limit` / `transferred_hit_limit` / `removed_hit_limit` in the counts and exits 1 |
+| `learn` | `rule_right_min 3, domain_share_min 0.9, rule_wrong_max 1` | Learn job thresholds. `machine_users` (default `["doc organizer"]`): SSICRM users whose transfers are machine work. Optional `look_back_days` (default 3) sets the CRM window; at most 5000 rows per status and date column are read (`SCAN_LIMIT`). When a search hits the cap, the run still learns what it read, shows `transferred_hit_limit` / `removed_hit_limit` in the counts and exits 1 |
 | `rule_version` | `0` | Bumped on every rule status change |
 
 ### Learn job
@@ -178,8 +177,8 @@ JOB=learn DRY_RUN=1 python src/main.py        # read and count only, writes noth
 `golden_check`; any other value prints `job_unknown` and exits 1. Every run prints a `job_start`
 line with the job name first.
 
-- **compare_with_crm** searches `UnMappedDocument` for status 4 (Transferred) created **or**
-  transferred (`transferredAt`) in the last `look_back_days` and compares each file the organizer knows with the AI result. A file with no AI answer (it went to
+- **compare_with_crm** searches `UnMappedDocument` for status 4 (Transferred) by `transferredAt` only,
+  from `look_back_days` before the run started until the run start, and compares each file the organizer knows with the AI result. A file with no AI answer (it went to
   Unknown) is learned too: its AI fields count as empty, so its truth is `strong`.
   A different answer is a `strong` truth. The same answer is `strong` when a human transferred it
   (`transferredByName` not in `learn.machine_users`), and `weak` when a machine user transferred it,
@@ -188,12 +187,9 @@ line with the job name first.
   search row has no profile and no category, the file is skipped (`truth_skipped_empty`); SSICRM has no GET by id.
   A truth set by a human through cdszone2's review endpoint (`source = "review_api"`) is never
   replaced; those files are counted in `truth_kept_review`.
-  It also searches status 2 (Processed) rows modified (`modifiedAt`) in the window. The search row has
-  no `modifiedByName`, so a person's edit is found by comparing with `crm_write`, where the organizer
-  keeps the status and the profile / liability / category it wrote: the row counts when the organizer
-  left it at another status (only a person moves a row to 2) or saved other values. A row the organizer
-  never wrote is skipped. Those truths have `source = "crm_edited"`, `by = "human"` and count in
-  `edited_seen`. A row found both ways is learned as transferred.
+  The CRM search cannot filter by `modifiedAt` (it is only a sort column), so a Processed (status 2)
+  row a person changed is learned once it is transferred; a different answer is then a `strong` truth
+  even when `DOC ORGANIZER` moved it.
 - **label_memory** copies the truth to `memory.label` for cdszone2's retrieval memory.
 - **make_rules** promotes `sender_domain → category` rules (share ≥ `domain_share_min`) after
   `rule_right_min` strong truths with no wrong result, and disables them when the share drops or

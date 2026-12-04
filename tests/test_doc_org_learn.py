@@ -17,9 +17,8 @@ class FakeCrm:
     Both are found by every date column. late_state / late_removed were created before the window,
     so only the action date column (transferredAt / retentionAt) finds them."""
 
-    def __init__(self, state=None, removed=(), broken=False, late_state=None, late_removed=(), edited=None):
+    def __init__(self, state=None, removed=(), broken=False, late_state=None, late_removed=()):
         self.state = state or {}
-        self.edited = edited or {}               # {doc_id: search row} found by status 2 + modifiedAt
         self.removed = list(removed)
         self.late_state = late_state or {}
         self.late_removed = list(late_removed)
@@ -37,8 +36,6 @@ class FakeCrm:
         if self.broken:
             raise RuntimeError("ssicrm down")
         late = date_column != "createdAt"
-        if status == 2:
-            return [{"documentId": doc_id.upper(), "status": 2, **row} for doc_id, row in self.edited.items()]
         if status == 4:
             state = {**self.state, **(self.late_state if late else {})}
             return [{"documentId": doc_id.upper(), **row} for doc_id, row in state.items()]
@@ -127,7 +124,7 @@ def test_three_strong_rights_make_a_domain_rule_but_never_a_profile_rule(store, 
     assert f0["memory"] == {"label": {"category_uuid": "c1"}, "strength": "strong"}
     event = last_event(capsys)
     assert event["counts"]["truth_added"] == 3 and event["counts"]["rules_promoted"] >= 1
-    assert three_rights.columns == [(2, "modifiedAt"), (4, "createdAt"), (4, "transferredAt"), (6, "createdAt"), (6, "retentionAt")]
+    assert three_rights.columns == [(4, "transferredAt"), (6, "createdAt"), (6, "retentionAt")]
     start_at, end_at = three_rights.windows[0]
     assert timedelta(days=3) - timedelta(minutes=1) < end_at - start_at <= timedelta(days=3)
 
@@ -408,17 +405,10 @@ def test_old_file_moved_by_a_human_in_the_window_is_learned(store, capsys):
     assert last_event(capsys)["counts"]["transferred_seen"] == 1
 
 
-def test_row_found_by_both_dates_is_counted_once(store, capsys):
-    add_file(store, "both", ai_profile="p1")
-    assert run(store, FakeCrm({"both": crm_row("p1")})) == 0
-    counts = last_event(capsys)["counts"]
-    assert counts["transferred_seen"] == 1 and counts["truth_added"] == 1
-
-
 def test_learn_reads_up_to_5000_rows_per_status(store, capsys):
     crm = FakeCrm()
     assert run(store, crm) == 0
-    assert sorted(zip(crm.asked, crm.limits)) == [(2, 5000), (4, 5000), (4, 5000), (6, 5000), (6, 5000)]
+    assert sorted(zip(crm.asked, crm.limits)) == [(4, 5000), (6, 5000), (6, 5000)]
     counts = last_event(capsys)["counts"]
     assert "transferred_hit_limit" not in counts and "removed_hit_limit" not in counts
 
@@ -472,50 +462,13 @@ def test_file_without_ai_answer_is_learned_when_a_human_transfers_it(store, caps
     assert truth["verdict"] == "wrong_profile"
 
 
-def organizer_wrote(store, file_id, status, profile="p1", liability="l1", category="c1"):
-    saved = {"profile_id": profile, "liability_id": liability, "category_uuid": category}
-    store.files.update_one({"_id": file_id}, {"$set": {"crm_write": {"action": "saved", "ok": True, "status": status, "saved": saved}}})
-
-
-def edited_row(profile="P1", liability="l1", category="c1"):
-    return {"profileId": profile, "liabilityId": liability, "category": category, "modifiedAt": "2026-12-04T16:58:57.18"}
-
-
-@pytest.mark.parametrize("wrote_status, row, why", [
-    (2, edited_row(profile="P2"), "person changed the profile the organizer saved"),
-    (2, edited_row(category="C7"), "person changed the category"),
-    (3, edited_row(), "organizer left it at Unknown; only a person moves it to Processed"),
-])
-def test_processed_row_a_person_changed_is_learned(store, capsys, wrote_status, row, why):
-    add_file(store, "f1", ai_profile="p1", ai_category="c1")
-    organizer_wrote(store, "f1", wrote_status)
-    crm = FakeCrm(edited={"f1": row})
-    assert run(store, crm) == 0, why
-    truth = store.files.find_one({"_id": "f1"})["truth"]
-    assert (truth["source"], truth["by"], truth["strength"]) == ("crm_edited", "human", "strong")
-    assert last_event(capsys)["counts"]["edited_seen"] == 1
-    assert (2, "modifiedAt") in crm.columns
-
-
-def test_processed_row_left_as_the_organizer_saved_it_is_not_learned(store, capsys):
-    add_file(store, "f1", ai_profile="p1", ai_category="c1")
-    organizer_wrote(store, "f1", 2)
-    assert run(store, FakeCrm(edited={"f1": edited_row()})) == 0
-    assert "truth" not in store.files.find_one({"_id": "f1"})
-    assert last_event(capsys)["counts"]["edited_seen"] == 0
-
-
-def test_processed_row_the_organizer_never_wrote_is_not_learned(store, capsys):
-    add_file(store, "f1", ai_profile="p1", ai_category="c1")     # crm_write has no status
-    assert run(store, FakeCrm(edited={"f1": edited_row(profile="P2")})) == 0
-    assert "truth" not in store.files.find_one({"_id": "f1"})
-
-
-def test_transferred_row_wins_over_the_same_row_edited(store):
-    add_file(store, "f1", ai_profile="p1", ai_category="c1")
-    organizer_wrote(store, "f1", 3)
-    edited = {"f1": edited_row(profile="P2")}
-    crm = FakeCrm({"f1": {**crm_row("p3"), "transferredByName": "Bean Tran"}}, edited=edited)
+def test_transferred_window_is_the_last_3_days_before_the_run(store):
+    """Only status 4 by transferredAt; the CRM cannot filter status 2 by modifiedAt."""
+    crm = FakeCrm()
+    before = now_utc()
     assert run(store, crm) == 0
-    truth = store.files.find_one({"_id": "f1"})["truth"]
-    assert (truth["profile_id"], truth["source"]) == ("p3", "crm_transferred")
+    after = now_utc()
+    assert 2 not in crm.asked
+    start_at, end_at = crm.windows[crm.columns.index((4, "transferredAt"))]
+    assert before <= end_at <= after
+    assert end_at - start_at == timedelta(days=3)
