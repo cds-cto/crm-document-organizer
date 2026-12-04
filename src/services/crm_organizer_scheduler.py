@@ -297,7 +297,7 @@ class DocOrgFlow:
 
             if check["verdict"] == JUNK:
                 line["skip_reason"] = "junk"
-                done = self.handle_junk(file_id, settings, crm)
+                done = self.handle_junk(file_id, check, settings, crm, row)
             elif check["verdict"] == UNSURE:
                 line["skip_reason"] = "junk_like"
                 done = self.handle_unsure(file_id, check, crm, row)
@@ -327,11 +327,20 @@ class DocOrgFlow:
             line["ms"] = int((time.monotonic() - began) * 1000)
             print(json.dumps(line))
 
+    @staticmethod
+    def save_after_crm(save, file_id: str, *args, **kwargs):
+        """The CRM row is already written, so a Mongo error here is only logged. Raising would make
+        handle_file put the row back in the queue (clear_pending) over what was just written."""
+        try:
+            save(file_id, *args, **kwargs)
+        except Exception as e:
+            print(json.dumps({"event": "mongo_save_after_crm_failed", "file_id": file_id, "error": short_error(e)}))
+
     def set_unknown(self, file_id: str, crm: SSICRMService, row: Optional[dict], note: Optional[str] = None) -> bool:
         """Last try failed, or the AI can never read the file: move the row out of the queue to Unknown
-        (row fields kept), so it does not block the oldest-first sync. False means it is not moved.
-        A failure before the row was read reads it again here; a row no longer in the queue is left alone.
-        `note` (why the AI cannot read it) goes to the description only when the row has none,
+        (row fields kept), so it does not block the oldest-first sync. True as soon as the CRM row is moved,
+        even when Mongo then fails. A failure before the row was read reads it again here; a row no longer
+        in the queue is left alone. `note` goes to the description only when the row has none,
         so text a human wrote is never replaced."""
         try:
             if row is None:
@@ -340,24 +349,29 @@ class DocOrgFlow:
                     print(json.dumps({"event": "set_unknown_skipped", "file_id": file_id, "reason": "not_in_queue"}))
                     return False
             description = note if note and not (row.get("description") or "").strip() else None
-            if crm.set_status(file_id, UNKNOWN, row, description=description) is not None:
-                self.store.save_crm_write(file_id, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN}, shadow=crm.shadow)
-                return True
-            print(json.dumps({"event": "set_unknown_failed", "file_id": file_id}))
+            if crm.set_status(file_id, UNKNOWN, row, description=description) is None:
+                print(json.dumps({"event": "set_unknown_failed", "file_id": file_id}))
+                return False
         except Exception as e:
             print(json.dumps({"event": "set_unknown_failed", "file_id": file_id, "error": short_error(e)}))
-        return False
+            return False
+        self.save_after_crm(self.store.save_crm_write, file_id, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN}, shadow=crm.shadow)
+        return True
 
-    def handle_junk(self, file_id: str, settings: dict, crm: SSICRMService) -> bool:
-        """Returns True when the CRM document is gone (no pending flag to clear). Deleted only when
-        junk_delete_on; in shadow mode ShadowCRM sends nothing and crm_shadow shows the delete."""
+    def handle_junk(self, file_id: str, check: dict, settings: dict, crm: SSICRMService, row: dict) -> bool:
+        """Deleted only when junk_delete_on; otherwise the row goes to Unknown with the junk reasons, so it
+        leaves status 0 and does not fill the oldest-first sync pages. In shadow mode ShadowCRM sends
+        nothing and crm_shadow shows what live would do."""
         if settings.get("junk_delete_on"):
             if not crm.delete_document(file_id):
                 raise StepError("delete_document failed")
-            self.store.finish_file(file_id, JUNK_REMOVED, {"action": "deleted", "ok": True, "error": None}, shadow=crm.shadow)
+            self.save_after_crm(self.store.finish_file, file_id, JUNK_REMOVED, {"action": "deleted", "ok": True, "error": None}, shadow=crm.shadow)
             return True
-        self.store.finish_file(file_id, JUNK_REMOVED, {"action": "none", "ok": True, "error": None}, shadow=crm.shadow)
-        return False
+        note = f"Doc Organizer: junk ({', '.join(check.get('reasons') or [])}), not deleted."
+        if not self.set_unknown(file_id, crm, row, note):
+            raise StepError("set_unknown failed")
+        self.save_after_crm(self.store.finish_file, file_id, JUNK_REMOVED, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN}, shadow=crm.shadow)
+        return True
 
     def handle_unsure(self, file_id: str, check: dict, crm: SSICRMService, row: dict) -> bool:
         """A file that looks like junk but has no active junk hash rule: the AI is not paid for it.
@@ -365,7 +379,7 @@ class DocOrgFlow:
         note = f"Doc Organizer: looks like junk ({', '.join(check.get('reasons') or [])}), not sent to the AI."
         if not self.set_unknown(file_id, crm, row, note):
             raise StepError("set_unknown failed")
-        self.store.finish_file(file_id, NEEDS_REVIEW, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN}, shadow=crm.shadow)
+        self.save_after_crm(self.store.finish_file, file_id, NEEDS_REVIEW, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN}, shadow=crm.shadow)
         return True
 
     def handle_needed(
@@ -424,7 +438,7 @@ class DocOrgFlow:
             crm_status = PROCESSED if crm_write["transfer"] == "ok" else UNKNOWN
             crm_write["status"] = crm_status
         counts.add(f"crm_status_{crm_status}")
-        self.store.finish_file(file_id, SAVED if crm_status == PROCESSED else NEEDS_REVIEW, crm_write, shadow=crm.shadow)
+        self.save_after_crm(self.store.finish_file, file_id, SAVED if crm_status == PROCESSED else NEEDS_REVIEW, crm_write, shadow=crm.shadow)
         return True
 
     def transfer_profile_only(self, fields: dict, ai_note: dict, crm: SSICRMService, counts: RunCounts) -> str:

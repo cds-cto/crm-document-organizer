@@ -211,22 +211,23 @@ def test_live_run_takes_files_a_shadow_run_finished_again(store, files):
     assert cds.file_calls == ["offer", "offer"]
 
 
-def test_live_run_records_junk_deletes_nothing_when_switch_is_off_and_saves_needed(store, files):
+def test_live_run_moves_junk_to_unknown_when_delete_is_off_and_saves_needed(store, files):
     mark_hash_junk(store, files["pixel"][2])
     flow, crm, cds = make_flow(store, files)
     summary = flow.run_once()
 
     assert not any(call[0] == "delete" for call in crm.calls)
-    assert crm.did("clear_pending", "pixel")
+    assert crm.did(("status", 3), "pixel") and not crm.did("clear_pending", "pixel")   # leaves status 0
+    assert crm.status_descriptions["pixel"] == "Doc Organizer: junk (hash_rule_human), not deleted."
     assert ("set_pending", "pixel", "image001.gif") in crm.titles
-    assert ("clear_pending", "pixel", "image001.gif") in crm.titles   # original title comes back
+    assert (("status", 3), "pixel", "image001.gif") in crm.titles   # original title comes back
     assert crm.did("save", "offer") and not crm.did("clear_pending", "offer")
     assert cds.file_calls == ["offer"]                       # junk never reaches cdszone2
     assert cds.mail_hints == {"offer": "m1"}                 # mail_id still goes to cdszone2 (SQL sender lookup)
 
     pixel = store.files.find_one({"_id": "pixel"})
     assert pixel["stage"] == "junk_removed"
-    assert pixel["crm_write"]["action"] == "none"
+    assert (pixel["crm_write"]["action"], pixel["crm_write"]["status"]) == ("unknown", 3)
     assert pixel["check"]["verdict"] == "junk"
     assert "sha256" in pixel["file"] and "bytes" not in str(pixel["file"].keys())
     offer = store.files.find_one({"_id": "offer"})
@@ -448,7 +449,7 @@ def test_crm_title_goes_back_on_pending_clear_and_save(store, files):
     flow.run_once()
 
     assert ("set_pending", "pixel", "Signature.gif") in crm.titles
-    assert ("clear_pending", "pixel", "Signature.gif") in crm.titles
+    assert (("status", 3), "pixel", "Signature.gif") in crm.titles
     assert ("set_pending", "offer", "Bank Statement.pdf") in crm.titles
     assert store.files.find_one({"_id": "offer"})["crm"]["title"] == "Bank Statement.pdf"
 
@@ -461,7 +462,7 @@ def test_pending_file_title_is_replaced_by_file_name(store, files, old_title):
     crm.files = {"pixel": ("Signature.gif",) + files["pixel"][1:]}
     flow.run_once()
     assert ("set_pending", "pixel", "Signature.gif") in crm.titles
-    assert ("clear_pending", "pixel", "Signature.gif") in crm.titles
+    assert (("status", 3), "pixel", "Signature.gif") in crm.titles
 
 
 def test_save_without_ai_title_keeps_crm_title(store, files):
@@ -848,3 +849,35 @@ def test_unknown_row_records_its_status_for_the_learn_job(store, files):
     flow.run_once()
     row = store.files.find_one({"_id": "memo"})
     assert row["stage"] == "failed" and row["crm_write"]["status"] == 3
+
+
+@pytest.mark.parametrize("route, transfer", [("auto", False), ("review", False), ("auto", True)])
+def test_mongo_error_after_crm_write_never_puts_the_row_back(store, files, monkeypatch, capsys, route, transfer):
+    """The CRM row is written (saved, Unknown or transferred): a Mongo error after that is only logged,
+    so the row is not set back to status 0 over the answer just written."""
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route=route)
+    if transfer:
+        store.system.update_one({"_id": "settings"}, {"$set": {"transfer_profile_only_on": True}})
+        cds.liability, cds.category = None, sorted(NO_LIABILITY_CATEGORIES)[0]
+
+    def broken_finish(*args, **kwargs):
+        raise RuntimeError("mongo down")
+
+    monkeypatch.setattr(store, "finish_file", broken_finish)
+    summary = flow.run_once()
+
+    assert crm.did("save", "offer") and crm.did("transfer", "offer") == transfer
+    assert not crm.did("clear_pending", "offer") and not crm.did(("status", 3), "offer")
+    assert "failed" not in summary["counts"]
+    assert "mongo_save_after_crm_failed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("junk_delete_on", [False, True])
+def test_mongo_error_after_junk_write_never_puts_the_row_back(store, files, monkeypatch, junk_delete_on):
+    mark_hash_junk(store, files["pixel"][2])
+    flow, crm, _ = make_flow(store, {"pixel": files["pixel"]}, junk_delete_on=junk_delete_on)
+    monkeypatch.setattr(store, "finish_file", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("mongo down")))
+    monkeypatch.setattr(store, "save_crm_write", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("mongo down")))
+    flow.run_once()
+    assert crm.did("delete" if junk_delete_on else ("status", 3), "pixel")
+    assert not crm.did("clear_pending", "pixel")

@@ -37,7 +37,9 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
         category / description, because the CRM PUT overwrites every field)
         preview -> download -> sha256 + size / image size / pdf pages
         junk check (small image or a person's hash rule, then score; no AI)
-          junk          -> junk_delete_on: DELETE in SSICRM (live only) | off: record only
+          junk          -> junk_delete_on: DELETE in SSICRM (live only) | off: status 3 (Unknown), the junk
+                           reasons in the description when it is empty ("Doc Organizer: junk (...), not deleted."),
+                           so junk never stays at status 0 and fills the oldest-first sync pages
           unsure        -> no AI call: status 3 (Unknown), stage needs_review, the junk reasons in the
                            description when it is empty ("Doc Organizer: looks like junk (...)")
           needed        -> file type not in settings.read_types: bad file, no AI call (see below)
@@ -55,6 +57,8 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
                            an empty title or the old placeholder "Pending File" becomes the file name
         on any failure: stage=failed, last_error, clear pending (retried later, max 5 tries);
                         the 5th failed try sets status 3 (Unknown) instead
+        once the CRM row is written (saved, Unknown, transferred, deleted), a Mongo error after it is
+                        only logged (mongo_save_after_crm_failed): the row is never set back to status 0
         bad file (type not in read_types, cdszone2 422 password PDF / type not supported, 413 too big):
                         stage=failed, attempts=5 at once, status 3 (Unknown) -> never retried,
                         out of the status 0 queue for a human (counted as bad_file); when the row
@@ -156,7 +160,7 @@ Read at the start of every run; created with these defaults when missing:
 | Key | Default | Meaning |
 | --- | ------- | ------- |
 | `mode` | `shadow` | `shadow`: dry run. The CRM is only read (search, read row, preview, download); nothing is written (no pending, save, status, transfer or delete), but the AI is still called. What live mode would have written goes to `crm_shadow` on the file, and each skipped write is logged as `crm_write_skipped`. `live`: writes the CRM rows as in "CRM status after a run". A file a shadow run finished whose row is still in the CRM queue is taken again by the first live run that sees it (counted as `reopened_shadow`; the AI is asked again) |
-| `junk_delete_on` | `false` | Delete junk documents in SSICRM (live mode; in shadow mode `crm_shadow` only shows the delete) |
+| `junk_delete_on` | `false` | Delete junk documents in SSICRM (live mode; in shadow mode `crm_shadow` only shows the delete). Off: junk goes to status 3 (Unknown) with the junk reasons |
 | `transfer_profile_only_on` | `false` | Let the organizer transfer a sure profile-only answer whose category has no liability (`NO_LIABILITY_CATEGORIES`: Bank Statements, POA, NPOA, WPOA, Form 1099, Other). cdszone2 `PUT /settings` does not accept this key yet: set it in Mongo |
 | `workers` | `4` | Parallel workers in Pass 2 |
 | `read_types` | `pdf, png, jpg, jpeg, gif, webp` | File name extensions the AI can read, read by the organizer and cdszone2. Other files skip the AI and go to status 3 (Unknown) |
@@ -385,6 +389,10 @@ default, `JOB` unset or `organizer`, cron `0 */3 * * *`), the learn job every da
 Run the pushed image on a scheduler (e.g. Cloud Run Jobs) as the
 `crm-document-organizer@polling-apps.iam.gserviceaccount.com` service account. `GCP_PROJECT` is
 set in the Dockerfile; no key file is needed there.
+
+Set the organizer job's task timeout well above `RUN_MINUTES` (production: 2 hours). Workers stop
+taking files at the time box but finish the file in hand; a task killed mid-file leaves that CRM
+row at status 1 (pending), which no run picks up again.
 
 ## Remote debugging
 
