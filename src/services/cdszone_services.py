@@ -49,8 +49,8 @@ class CDSZone2Service:
 
     @staticmethod
     def normalize_v2_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-        """status / title / category_uuid / ProfileId / LiabilityId plus confidence / route / decision_by
-        (route and decision_by lower-case)."""
+        """status / title / category_uuid / ProfileId / LiabilityId plus confidence / route / decision_by /
+        no_match_reason (the last three lower-case)."""
         payload = payload if isinstance(payload, dict) else {}
         out = {name: payload.get(name) for name in ("status", "title", "category_uuid", "ProfileId", "LiabilityId")}
         try:
@@ -59,4 +59,5 @@ class CDSZone2Service:
             out["confidence"] = None
         out["route"] = str(payload.get("route") or "").strip().lower() or None
         out["decision_by"] = str(payload.get("decision_by") or "").strip().lower() or None
+        out["no_match_reason"] = str(payload.get("no_match_reason") or "").strip().lower() or None
         return out

@@ -29,6 +29,8 @@ class FakeCrm:
         self.descriptions = {}
         self.rows_sent = []
         self.status_descriptions = {}
+        self.saves = []
+        self.transfer_ok = True
         self.r = FakeSession()
 
     def make_worker_copy(self):
@@ -83,7 +85,12 @@ class FakeCrm:
     def save_changes(self, document_id, **kwargs):
         self.calls.append(("save", document_id))
         self.saved[document_id] = kwargs
+        self.saves.append((document_id, kwargs))
         return {} if self.save_ok else None
+
+    def transfer_document(self, doc_id):
+        self.calls.append(("transfer", doc_id))
+        return self.transfer_ok
 
     def did(self, action, doc_id):
         return (action, doc_id) in self.calls
@@ -94,6 +101,9 @@ class FakeCds:
 
     def __init__(self, route="auto", status=200, profile="p1", liability="l1"):
         self.route = route
+        self.crm_status = 2
+        self.category = "c1"
+        self.no_match_reason = None
         self.status = status
         self.profile = profile
         self.liability = liability
@@ -109,9 +119,9 @@ class FakeCds:
         self.file_calls.append(file_id)
         self.profile_hints[file_id] = profile_id
         self.mail_hints[file_id] = mail_id
-        return self.status, {"status": 2, "title": "Offer", "category_uuid": "c1", "ProfileId": self.profile,
-                             "LiabilityId": self.liability, "confidence": 0.95, "route": self.route.upper(),
-                             "decision_by": "ai"}
+        return self.status, {"status": self.crm_status, "title": "Offer", "category_uuid": self.category,
+                             "ProfileId": self.profile, "LiabilityId": self.liability, "confidence": 0.95,
+                             "route": self.route.upper(), "decision_by": "ai", "no_match_reason": self.no_match_reason}
 
 
 def make_flow(store, files, route="auto", mode="shadow", junk_delete_on=False, workers=2):
@@ -188,14 +198,12 @@ def test_live_run_deletes_junk_only_when_switch_is_on(store, files):
 
 
 @pytest.mark.parametrize("mode", ["live", "shadow"])
-def test_review_route_saves_ai_fields_and_moves_row_to_processed(store, files, mode):
+def test_review_route_saves_ai_fields_and_goes_to_unknown_with_why(store, files, mode):
     flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review", mode=mode)
-    crm.profiles = {"offer": ("P9", "L9")}
-    crm.categories = {"offer": "cat-by-human"}
     real_classify = cds.classify_file
 
     def classify_and_write_ai(*args, **kwargs):
-        store.files.update_one({"_id": "offer"}, {"$set": {"ai.description_short": "Offer letter"}})
+        store.files.update_one({"_id": "offer"}, {"$set": {"ai.description_short": "Offer letter", "ai.match_by": "last4_pnc"}})
         return real_classify(*args, **kwargs)
 
     cds.classify_file = classify_and_write_ai
@@ -203,7 +211,8 @@ def test_review_route_saves_ai_fields_and_moves_row_to_processed(store, files, m
     assert crm.did("save", "offer") and not crm.did("clear_pending", "offer")
     sent = crm.saved["offer"]
     assert (sent["profile_id"], sent["liability_id"], sent["category"], sent["title"]) == ("p1", "l1", "c1", "Offer")
-    assert sent["status"] == 2 and sent["description"] == "Offer letter"
+    assert sent["status"] == 3
+    assert sent["description"] == "[REVIEW] match by last4 pnc, confidence 0.95. Offer letter"
     row = store.files.find_one({"_id": "offer"})
     assert row["stage"] == "needs_review" and row["crm_write"]["action"] == "saved"
 
@@ -223,7 +232,7 @@ def test_review_route_keeps_row_fields_the_ai_left_empty(store, files):
     flow.run_once()
     sent = crm.saved["offer"]
     assert (sent["profile_id"], sent["liability_id"], sent["category"]) == ("p9", "l9", "cat-by-human")
-    assert sent["status"] == 2
+    assert sent["status"] == 3
 
 
 def test_failed_save_marks_failed_and_clears_pending(store, files):
@@ -274,12 +283,13 @@ def test_bad_file_note_never_replaces_a_human_description(store, files):
     assert crm.did(("status", 3), "offer") and crm.status_descriptions["offer"] is None
 
 
-def test_last_try_failure_writes_no_note(store, files):
+def test_last_try_failure_writes_out_of_tries_note(store, files):
     flow, crm, _ = make_flow(store, {"offer": files["offer"]})
     crm.save_ok = False
     for _ in range(5):
         flow.run_once()
-    assert crm.did(("status", 3), "offer") and crm.status_descriptions["offer"] is None
+    assert crm.did(("status", 3), "offer")
+    assert crm.status_descriptions["offer"] == "Doc Organizer: could not finish this file after 5 tries."
 
 
 def test_workers_split_files_and_handle_each_once(store, files):
@@ -324,13 +334,37 @@ def test_crm_profile_is_sent_as_hint_and_kept_when_ai_finds_none(store, files):
     assert store.files.find_one({"_id": "offer"})["crm"]["profile_id"] == "p9"
 
 
-def test_ai_profile_wins_and_crm_liability_is_dropped_when_profile_changes(store, files):
-    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
-    crm.profiles = {"offer": ("P9", "L9")}
-    cds.profile, cds.liability = "p1", None
+@pytest.mark.parametrize("route", ["auto", "review"])
+def test_profile_a_person_set_is_kept_when_ai_suggests_another_client(store, files, route):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route=route)
+    crm.profiles = {"offer": ("P9", None)}
+    cds.profile, cds.liability = "p1", "l1"
     flow.run_once()
 
-    assert crm.saved["offer"]["profile_id"] == "p1" and crm.saved["offer"]["liability_id"] is None
+    sent = crm.saved["offer"]
+    assert (sent["profile_id"], sent["liability_id"]) == ("p9", None)   # AI liability belongs to the other client
+    assert sent["status"] == 3 and sent["description"] == "[REVIEW] AI suggests another client."
+    assert store.files.find_one({"_id": "offer"})["stage"] == "needs_review"
+
+
+def test_liability_a_person_set_is_kept_when_ai_suggests_another(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.profiles = {"offer": ("P1", "L9")}
+    cds.profile, cds.liability = "p1", "l1"
+    flow.run_once()
+
+    sent = crm.saved["offer"]
+    assert (sent["profile_id"], sent["liability_id"]) == ("p1", "l9")
+    assert sent["status"] == 3 and sent["description"] == "[REVIEW] AI suggests another liability."
+
+
+def test_crm_liability_is_used_when_ai_finds_none_for_the_same_client(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.profiles = {"offer": ("P1", "L9")}
+    cds.liability = None
+    flow.run_once()
+    sent = crm.saved["offer"]
+    assert (sent["profile_id"], sent["liability_id"], sent["status"]) == ("p1", "l9", 2)
 
 
 def test_failed_file_goes_back_with_its_crm_profile(store, files):
@@ -460,8 +494,8 @@ def test_last_try_moves_row_to_unknown(store, files):
     assert store.files.find_one({"_id": "offer"})["attempts"] == 5
 
 
-@pytest.mark.parametrize("ai_status", [None, "", 0, 1, "1"])
-def test_sure_answer_without_a_done_status_goes_to_processed(store, files, ai_status):
+@pytest.mark.parametrize("ai_status", [None, "", 0, 1, "1", 3])
+def test_sure_answer_without_an_enrolled_liability_goes_to_unknown(store, files, ai_status):
     flow, crm, cds = make_flow(store, {"offer": files["offer"]})
     real_classify = cds.classify_file
 
@@ -471,7 +505,8 @@ def test_sure_answer_without_a_done_status_goes_to_processed(store, files, ai_st
 
     cds.classify_file = classify_with_status
     flow.run_once()
-    assert crm.saved["offer"]["status"] == 2
+    assert crm.saved["offer"]["status"] == 3
+    assert crm.saved["offer"]["description"] == "[REVIEW] liability not enrolled."
 
 
 def test_last_try_failure_before_pending_moves_row_to_unknown(store, files):
@@ -572,3 +607,154 @@ def test_set_status_sends_row_fields_and_replaces_description_only_when_given():
     assert sent[0] == {"documentId": "d1", "profileId": "P1", "liabilityId": "L1", "title": "Bank.pdf",
                        "category": "c1", "description": "by human", "status": 1}
     assert sent[1]["description"] == "by ai" and sent[1]["status"] == 2 and sent[1]["category"] == "c1"
+
+
+BANK = "8733b3ad-2cea-4ed9-bfe4-a85f9e68b743"   # Bank Statements: a category with no liability
+
+
+@pytest.mark.parametrize("route", ["auto", "auto_sample", "review", "", None])
+@pytest.mark.parametrize("ai_status", [2, 3, None])
+@pytest.mark.parametrize("profile, liability, category", [("p1", "l1", "c1"), ("p1", None, BANK), ("p1", None, "c1"), (None, None, "c1")])
+@pytest.mark.parametrize("clash", [None, "AI suggests another client"])
+@pytest.mark.parametrize("can_transfer", [True, False])
+def test_only_a_sure_answer_without_clash_can_reach_status_2(route, ai_status, profile, liability, category, clash, can_transfer):
+    from services.crm_organizer_scheduler import pick_crm_status
+    result = {"route": route, "status": ai_status, "confidence": 0.5, "no_match_reason": None}
+    status, tag, transfer = pick_crm_status(result, profile, liability, category, clash, "last4", can_transfer)
+    if route not in ("auto", "auto_sample") or clash or not profile:
+        assert status == 3 and not transfer
+    if status == 2:
+        assert route in ("auto", "auto_sample") and not clash and profile
+        assert (liability and ai_status == 2) or (transfer and category == BANK)
+    if route == "review":
+        assert status != 2
+
+
+@pytest.mark.parametrize("reason, note", [
+    ("no_client_name", "Doc Organizer: no client name on the document."),
+    ("addressed_to_company", "Doc Organizer: addressed to the company."),
+    ("name_not_in_crm", "Doc Organizer: name not in CRM."),
+    ("name_shared", "Doc Organizer: name shared by several clients."),
+    ("unreadable", "Doc Organizer: AI could not read the file."),
+    (None, "Doc Organizer: no client found."),
+])
+def test_no_profile_goes_to_unknown_with_the_reason(store, files, reason, note):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    cds.profile, cds.liability, cds.no_match_reason = None, None, reason
+    flow.run_once()
+    sent = crm.saved["offer"]
+    assert sent["status"] == 3 and sent["profile_id"] is None and sent["description"] == note
+
+
+def test_auto_sample_is_tagged_so_staff_can_find_it(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="auto_sample")
+    real_classify = cds.classify_file
+
+    def classify_and_write_ai(*args, **kwargs):
+        store.files.update_one({"_id": "offer"}, {"$set": {"ai.description_short": "Offer letter"}})
+        return real_classify(*args, **kwargs)
+
+    cds.classify_file = classify_and_write_ai
+    flow.run_once()
+    assert crm.saved["offer"]["status"] == 2 and crm.saved["offer"]["description"] == "[SAMPLE] Offer letter"
+
+
+def test_auto_answer_has_no_tag(store, files):
+    flow, crm, _ = make_flow(store, {"offer": files["offer"]})
+    flow.run_once()
+    assert crm.saved["offer"]["status"] == 2 and crm.saved["offer"]["description"] is None
+
+
+def profile_only_flow(store, files, transfer_on, category=BANK):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    store.system.update_one({"_id": "settings"}, {"$set": {"transfer_profile_only_on": transfer_on}})
+    cds.liability, cds.crm_status, cds.category = None, 3, category
+    return flow, crm, cds
+
+
+def test_profile_only_answer_is_transferred_when_the_switch_is_on(store, files):
+    flow, crm, _ = profile_only_flow(store, files, transfer_on=True)
+    summary = flow.run_once()
+    assert crm.did("transfer", "offer")
+    assert [kw["status"] for _, kw in crm.saves] == [2]
+    row = store.files.find_one({"_id": "offer"})
+    assert row["stage"] == "saved" and row["crm_write"]["transfer"] == "ok"
+    assert summary["counts"]["transferred"] == 1
+
+
+def test_profile_only_answer_waits_for_a_person_when_the_switch_is_off(store, files):
+    flow, crm, _ = profile_only_flow(store, files, transfer_on=False)
+    flow.run_once()
+    assert not crm.did("transfer", "offer")
+    assert crm.saved["offer"]["status"] == 3
+    assert crm.saved["offer"]["description"] == "[REVIEW] profile only, transfer by hand."
+
+
+def test_failed_transfer_moves_row_to_unknown(store, files):
+    flow, crm, _ = profile_only_flow(store, files, transfer_on=True)
+    crm.transfer_ok = False
+    summary = flow.run_once()
+    assert [kw["status"] for _, kw in crm.saves] == [2, 3]
+    assert crm.saved["offer"]["description"] == "[REVIEW] transfer failed."
+    assert crm.saved["offer"]["profile_id"] == "p1"
+    row = store.files.find_one({"_id": "offer"})
+    assert row["stage"] == "needs_review" and row["crm_write"]["transfer"] == "failed"
+    assert summary["counts"]["transfer_failed"] == 1
+
+
+def test_transfer_error_is_treated_as_a_failed_transfer(store, files):
+    flow, crm, _ = profile_only_flow(store, files, transfer_on=True)
+
+    def broken_transfer(doc_id):
+        raise RuntimeError("crm down")
+
+    crm.transfer_document = broken_transfer
+    flow.run_once()
+    assert crm.saved["offer"]["status"] == 3 and crm.saved["offer"]["description"] == "[REVIEW] transfer failed."
+
+
+def test_profile_only_answer_in_a_liability_category_is_never_transferred(store, files):
+    flow, crm, _ = profile_only_flow(store, files, transfer_on=True, category="c1")
+    flow.run_once()
+    assert not crm.did("transfer", "offer")
+    assert crm.saved["offer"]["status"] == 3 and crm.saved["offer"]["description"] == "[REVIEW] no liability found."
+
+
+def test_unsure_file_skips_the_ai_and_goes_to_unknown(store, files):
+    logo = image_bytes("PNG", size=(120, 40))
+    flow, crm, cds = make_flow(store, {"logo": ("logo.png", "image/png", logo)})
+    store.system.update_one({"_id": "settings"}, {"$set": {"junk.score_min": 3}})
+    summary = flow.run_once()
+    assert cds.file_calls == []
+    assert crm.did(("status", 3), "logo") and not crm.did("clear_pending", "logo")
+    assert crm.status_descriptions["logo"].startswith("Doc Organizer: looks like junk (small_size, small_image")
+    row = store.files.find_one({"_id": "logo"})
+    assert row["stage"] == "needs_review" and row["check"]["verdict"] == "unsure"
+    assert summary["counts"]["unsure"] == 1
+
+    flow.run_once()
+    assert crm.calls.count(("set_pending", "logo")) == 1   # finished: not taken again
+
+
+def test_unsure_file_keeps_a_human_description(store, files):
+    flow, crm, cds = make_flow(store, {"logo": ("logo.png", "image/png", image_bytes("PNG", size=(120, 40)))})
+    store.system.update_one({"_id": "settings"}, {"$set": {"junk.score_min": 3}})
+    crm.descriptions = {"logo": "note by human"}
+    flow.run_once()
+    assert crm.did(("status", 3), "logo") and crm.status_descriptions["logo"] is None
+
+
+def test_crm_write_keeps_what_the_organizer_saved(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.profiles = {"offer": ("P9", None)}
+    flow.run_once()
+    crm_write = store.files.find_one({"_id": "offer"})["crm_write"]
+    assert crm_write["status"] == 3
+    assert crm_write["saved"] == {"profile_id": "p9", "liability_id": None, "category_uuid": "c1"}
+
+
+def test_unknown_row_records_its_status_for_the_learn_job(store, files):
+    flow, crm, _ = make_flow(store, {"memo": ("memo.docx", "application/msword", b"PK")})
+    flow.run_once()
+    row = store.files.find_one({"_id": "memo"})
+    assert row["stage"] == "failed" and row["crm_write"]["status"] == 3

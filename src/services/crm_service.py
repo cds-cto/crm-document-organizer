@@ -13,8 +13,8 @@ LEARN_PAGE_SIZE = 100
 # UnMappedDocument status values
 UNMAPPED = 0  # in the queue
 PENDING = 1  # the organizer is working on it
-PROCESSED = 2  # done: saved by the organizer, or a low-confidence (review) answer left for a human
-UNKNOWN = 3  # the AI cannot read the file, or every try failed: a human must look at it
+PROCESSED = 2  # a sure answer with an enrolled liability: crm-document-transferrer moves it and runs its actions
+UNKNOWN = 3  # a human must look at it: review answer, no profile, junk-like file, bad file or out of tries
 TRANSFERRED = 4  # a human (or the organizer) moved the file to a profile
 REMOVED = 6  # Retention: a human moved the file out of the queue (retentionBy is set)
 
@@ -231,6 +231,17 @@ class SSICRMService:
         res = self.r.delete(url, headers=headers, timeout=60)
         if res.status_code not in (200, 204):
             print(f"Failed to delete document {document_id}. Status code: {res.status_code}; Body: {res.text[:400]}")
+            return False
+        return True
+
+    def transfer_document(self, document_id: str) -> bool:
+        """Moves the document to the profile saved on its row (the CRM needs only a profile)."""
+        self._require_auth()
+        headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
+        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/transfer/{document_id}"
+        res = self.r.post(url, json={"internalReferenceId": None, "referenceType": None}, headers=headers, timeout=60)
+        if res.status_code != 200:
+            print(f"Failed to transfer document {document_id}. Status code: {res.status_code}; Body: {res.text[:400]}")
             return False
         return True
 

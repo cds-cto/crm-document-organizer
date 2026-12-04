@@ -148,10 +148,10 @@ class DocOrgStore:
         self.files.update_one({"_id": file_id}, {"$set": {
             "file": info, "check": {**check, "checked_at": now}, "stage": CHECKED, "updated_at": now}})
 
-    def get_ai_description(self, file_id: str) -> Optional[str]:
-        """ai.description_short that cdszone2 wrote on the file during classify_file."""
-        row = self.files.find_one({"_id": file_id}, {"ai.description_short": 1}) or {}
-        return (row.get("ai") or {}).get("description_short")
+    def get_ai_note(self, file_id: str) -> dict:
+        """ai.description_short and ai.match_by that cdszone2 wrote on the file during classify_file."""
+        row = self.files.find_one({"_id": file_id}, {"ai.description_short": 1, "ai.match_by": 1}) or {}
+        return row.get("ai") or {}
 
     def set_stage(self, file_id: str, stage: str):
         self.files.update_one({"_id": file_id}, {"$set": {"stage": stage, "updated_at": now_utc()}})
@@ -161,6 +161,11 @@ class DocOrgStore:
         self.files.update_one({"_id": file_id}, {"$set": {
             "stage": stage, "crm_write": {**crm_write, "at": now},
             "last_error": None, "updated_at": now}})
+
+    def save_crm_write(self, file_id: str, crm_write: dict):
+        """What the organizer last wrote to the CRM row, without changing the stage."""
+        now = now_utc()
+        self.files.update_one({"_id": file_id}, {"$set": {"crm_write": {**crm_write, "at": now}, "updated_at": now}})
 
     def mark_failed(self, file_id: str, error: str, give_up: bool = False):
         """give_up: the file can never work (cdszone2 422), so attempts jumps to MAX_ATTEMPTS and no run takes it again."""

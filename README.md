@@ -38,16 +38,19 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
         preview -> download -> sha256 + size / image size / pdf pages
         junk check (hash rule + score, no AI)
           junk          -> shadow: record only | live + junk_delete_on: DELETE in SSICRM
-          needed/unsure -> file type not in settings.read_types: bad file, no AI call (see below)
+          unsure        -> no AI call: status 3 (Unknown), stage needs_review, the junk reasons in the
+                           description when it is empty ("Doc Organizer: looks like junk (...)")
+          needed        -> file type not in settings.read_types: bad file, no AI call (see below)
                            POST /file/classify (multipart file, file_id, mail_id, profile_id) ► title / category /
                                                                            profile / liability +
-                                                                           confidence / route / decision_by
+                                                                           confidence / route / decision_by /
+                                                                           no_match_reason
                            profile_id = the profile the CRM row already has (hint for the SQL search);
-                           pending, clear pending and save keep that profile / liability when the AI finds none
+                           a profile or liability a person set on the row is never replaced: the AI's
+                           other answer stays only in Mongo (files.ai) and the row goes to review
                            shadow and live: every route saves the AI title / category / profile /
                            liability + description (a field the AI left empty keeps the row's value);
-                           route "review": status 2 (Processed), stage needs_review, so a human checks
-                           it and the learn job learns from what they change
+                           the CRM status and a tag in front of the description follow the status table below
                            title: pending / clear pending send back the CRM row title (crm.title);
                            an empty title or the old placeholder "Pending File" becomes the file name
         on any failure: stage=failed, last_error, clear pending (retried later, max 5 tries);
@@ -60,11 +63,36 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
         Review and Unknown rows leave status 0, so they never fill the oldest-first sync pages.
 
 learn job (every day at 12 AM PST, JOB=learn python src/main.py)
+        CRM status 2 (Processed) modified in the last 3 days (modifiedAt) and changed by a person after the organizer wrote it -> truth
         CRM status 4 (Transferred), created or transferred in the last 3 days, oldest 5000 -> truth | label_memory | make_rules
         CRM status 6 (Retention), created or retained in the last 3 days, oldest 5000 -> hash rules -> active junk | update_hash_kinds
         JOB=golden_check (weekly): POST /golden/guess per golden file, compared with truth.category_uuid
         (else memory.label.category_uuid) -> accuracy in the job log
 ```
+
+### CRM status after a run
+
+Status 2 keeps its v1 meaning: `crm-document-transferrer` transfers every status-2 row that has a
+liability and runs the category's document actions, with no person in between. So only a sure answer
+gets status 2. Every row a person must touch is status 3 and its description says why.
+
+| Answer | CRM status | Description starts with | Next |
+| ------ | ---------- | ----------------------- | ---- |
+| `auto`, enrolled liability (cdszone2 status 2) | 2 Processed | nothing | crm-document-transferrer transfers it and runs the document actions |
+| `auto_sample`, enrolled liability | 2 Processed | `[SAMPLE]` | same; staff can find the sample rows after the transfer |
+| `auto` / `auto_sample`, profile only, category in `NO_LIABILITY_CATEGORIES`, `transfer_profile_only_on = true` | 2, then transferred by the organizer | nothing / `[SAMPLE]` | done (Transferred); the transferrer skips rows with no liability |
+| same, transfer failed | 3 Unknown | `[REVIEW] transfer failed.` | staff transfer it by hand |
+| same, `transfer_profile_only_on = false` | 3 Unknown | `[REVIEW] profile only, transfer by hand.` | staff |
+| `auto` / `auto_sample`, profile only, other category | 3 Unknown | `[REVIEW] no liability found.` | staff |
+| `auto` / `auto_sample`, liability not enrolled | 3 Unknown | `[REVIEW] liability not enrolled.` | staff |
+| `review` | 3 Unknown | `[REVIEW] match by <match_by>, confidence <n>.` | staff confirm and transfer by hand |
+| AI picked another profile / liability than the one a person set | 3 Unknown | `[REVIEW] AI suggests another client.` / `... another liability.` | staff; the row keeps the person's values |
+| no profile | 3 Unknown | `Doc Organizer: <no_match_reason>.` (no client name, addressed to the company, name not in CRM, name shared by several clients, AI could not read the file) | staff |
+| `unsure` junk check | 3 Unknown | `Doc Organizer: looks like junk (...)` (only when the row has no description) | staff keep or retain it |
+| bad file / 5th failed try | 3 Unknown | the bad-file reason / `Doc Organizer: could not finish this file after 5 tries.` (only when the row has no description) | staff |
+
+`match_by` and the AI description come from `files.ai`, which cdszone2 writes during `classify_file`.
+The tag is put in front of the AI description; the CRM cuts the description at 500 characters.
 
 ### Junk check
 
@@ -78,7 +106,8 @@ Runs in the organizer, never calls an LLM (`src/services/junk_file_service.py`):
   It becomes `active` when a human sets it, or when the learn job sees a file with that hash
   removed in SSICRM (status 6, Retention).
 - Otherwise a score (small size, small image, auto name like `image001.png`, many sender domains,
-  seen often) gives `unsure` at `settings.junk.score_min` or more, else `needed`. Both go to cdszone2.
+  seen often) gives `unsure` at `settings.junk.score_min` or more, else `needed`. Only `needed` goes
+  to cdszone2; an `unsure` file goes to status 3 for a person, so the AI is not paid for it.
 
 Each non-document file bumps the counters on its hash rule (`seen.files`, `seen.domains`), which
 the learn job uses to propose junk candidates.
@@ -118,13 +147,14 @@ Read at the start of every run; created with these defaults when missing:
 
 | Key | Default | Meaning |
 | --- | ------- | ------- |
-| `mode` | `shadow` | `shadow`: record every verdict, delete nothing. `live`: also delete junk when `junk_delete_on`. Both save `auto` / `auto_sample` results and move `review` files to status 2 (Processed) with only the AI description added |
+| `mode` | `shadow` | `shadow`: delete no junk. `live`: also delete junk when `junk_delete_on`. Shadow is not a dry run: both modes write the CRM rows as in "CRM status after a run" |
 | `junk_delete_on` | `false` | Live mode only: delete junk documents in SSICRM |
+| `transfer_profile_only_on` | `false` | Let the organizer transfer a sure profile-only answer whose category has no liability (`NO_LIABILITY_CATEGORIES`: Bank Statements, POA, NPOA, WPOA, Form 1099, Other). cdszone2 `PUT /settings` does not accept this key yet: set it in Mongo |
 | `workers` | `4` | Parallel workers in Pass 2 |
 | `read_types` | `pdf, png, jpg, jpeg, gif, webp` | File name extensions the AI can read, read by the organizer and cdszone2. Other files skip the AI and go to status 3 (Unknown) |
 | `rules_on` | `true` | Read by cdszone2 |
 | `junk` | `score_min 6, small_size 30000, small_side 200, domain_min 10, seen_min 30` | Junk score thresholds |
-| `learn` | `rule_right_min 3, domain_share_min 0.9, rule_wrong_max 1` | Learn job thresholds. `machine_users` (default `["doc organizer"]`): SSICRM users whose transfers are machine work. Optional `look_back_days` (default 3) sets the CRM window; at most 5000 rows per status and date column are read (`SCAN_LIMIT`), and `transferred_hit_limit` / `removed_hit_limit` in the run counts show the cap was reached |
+| `learn` | `rule_right_min 3, domain_share_min 0.9, rule_wrong_max 1` | Learn job thresholds. `machine_users` (default `["doc organizer"]`): SSICRM users whose transfers are machine work. Optional `look_back_days` (default 3) sets the CRM window; at most 5000 rows per status and date column are read (`SCAN_LIMIT`). When a search hits the cap, the run still learns what it read, shows `edited_hit_limit` / `transferred_hit_limit` / `removed_hit_limit` in the counts and exits 1 |
 | `rule_version` | `0` | Bumped on every rule status change |
 
 ### Learn job
@@ -149,6 +179,12 @@ line with the job name first.
   search row has no profile and no category, the file is skipped (`truth_skipped_empty`); SSICRM has no GET by id.
   A truth set by a human through cdszone2's review endpoint (`source = "review_api"`) is never
   replaced; those files are counted in `truth_kept_review`.
+  It also searches status 2 (Processed) rows modified (`modifiedAt`) in the window. The search row has
+  no `modifiedByName`, so a person's edit is found by comparing with `crm_write`, where the organizer
+  keeps the status and the profile / liability / category it wrote: the row counts when the organizer
+  left it at another status (only a person moves a row to 2) or saved other values. A row the organizer
+  never wrote is skipped. Those truths have `source = "crm_edited"`, `by = "human"` and count in
+  `edited_seen`. A row found both ways is learned as transferred.
 - **label_memory** copies the truth to `memory.label` for cdszone2's retrieval memory.
 - **make_rules** promotes `sender_domain → category` rules (share ≥ `domain_share_min`) after
   `rule_right_min` strong truths with no wrong result, and disables them when the share drops or
@@ -156,6 +192,8 @@ line with the job name first.
   (two client files are almost never the same bytes), and never a
   `sender_email → profile` rule: a client can cancel a profile and sign up again with the same
   email, so cdszone2 looks the sender's active profile up in SQL on every email.
+  Today this step finds nothing: nobody writes `files.keys.sender_domain` (see above), so no domain
+  rule is made until the email project writes it.
 - **update_hash_kinds** only records junk. It searches status 6 (Retention: a human moved the file out of the queue) created or retained (`retentionAt`) in the same window and
   sets every non-active hash rule whose `seen.example_file_ids` holds a removed id to `active` +
   `junk`, except rules set by a human. Then it proposes busy, mostly-`unsure` hashes as junk

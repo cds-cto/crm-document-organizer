@@ -48,6 +48,17 @@ DOC_MIMES = {
     "image/tif",
 }
 
+# Categories that belong to a client but usually to no liability (same list as cdszone2
+# NO_LIABILITY_CATEGORIES): Bank Statements, POA, NPOA, WPOA, Form 1099, Other. A transfer needs only a profile.
+NO_LIABILITY_CATEGORIES = frozenset({
+    "8733b3ad-2cea-4ed9-bfe4-a85f9e68b743",
+    "94c17769-9f7e-4674-8db1-94a2c5c715f4",
+    "7c129cfe-b26b-469f-8f70-f839cb6e60ca",
+    "9e1cf4a2-c213-4d70-b762-7bfae9679738",
+    "ce56827e-2d0e-49f2-97a0-d251fb6ff612",
+    "9f9486ee-bc05-40af-8a15-50ec08843832",
+})
+
 MAX_HISTORY = 3
 MAX_EXAMPLE_IDS = 5
 MAX_DOMAINS = 200
@@ -55,6 +66,9 @@ MAX_DOMAINS = 200
 DEFAULT_SETTINGS = {
     "mode": "shadow",
     "junk_delete_on": False,
+    # A sure answer with a profile, no liability and a category in NO_LIABILITY_CATEGORIES is
+    # transferred by the organizer itself (crm-document-transferrer skips rows with no liability).
+    "transfer_profile_only_on": False,
     "rules_on": True,
     "workers": 4,
     # File types (name extension) the AI can read. Other files skip the AI and go to Unknown in the CRM.
@@ -64,7 +78,7 @@ DEFAULT_SETTINGS = {
     "limits": {"auto_min": 0.90, "sample_min": 0.75, "sample_rate": 0.05},
     "junk": {"score_min": 6, "small_size": 30000, "small_side": 200, "domain_min": 10, "seen_min": 30},
     "learn": {"rule_right_min": 3, "domain_share_min": 0.9, "rule_wrong_max": 1,
-              "no_change_days": 7, "few_shot_k": 5,
+              "few_shot_k": 5,
               # SSICRM users whose transfers are machine work (transferredByName, lower case), not human truth
               "machine_users": ["doc organizer"]},
 }

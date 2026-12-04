@@ -8,9 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from doc_org_fields import DOC_MIMES, clean_id, JUNK, JUNK_REMOVED, NEEDS_REVIEW, SAVE_ROUTES, SAVED, SENT_TO_AI
+from doc_org_fields import AUTO_SAMPLE, DOC_MIMES, JUNK, JUNK_REMOVED, NEEDS_REVIEW, NO_LIABILITY_CATEGORIES, SAVE_ROUTES, SAVED, SENT_TO_AI, UNSURE, clean_id
 from services.cdszone_services import CDSZone2Service
-from services.crm_service import PAGE_SIZE, PENDING, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, SSICRMService, read_document_row
+from services.crm_service import PAGE_SIZE, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, SSICRMService, read_document_row
 from services.doc_org_store import MAX_ATTEMPTS, DocOrgStore, now_utc
 from services.junk_file_service import check_file, get_file_info
 
@@ -27,24 +27,70 @@ def get_file_type(file_name: Optional[str]) -> str:
     return name.rsplit(".", 1)[-1].strip().lower() if "." in name else ""
 
 
-def keep_crm_profile(result: dict, crm_profile: Optional[str], crm_liability: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
-    """Profile and liability to save: the AI answer, or the CRM's own values when the AI found no profile.
-    The CRM liability is kept only while the saved profile is still the CRM profile."""
-    profile_id = result.get("ProfileId") or crm_profile
-    liability_id = result.get("LiabilityId")
-    if not liability_id and crm_profile and str(profile_id or "").strip().lower() == str(crm_profile).strip().lower():
+OTHER_CLIENT = "AI suggests another client"
+OTHER_LIABILITY = "AI suggests another liability"
+NO_MATCH_NOTES = {
+    "no_client_name": "no client name on the document",
+    "addressed_to_company": "addressed to the company",
+    "name_not_in_crm": "name not in CRM",
+    "name_shared": "name shared by several clients",
+    "pdf_password_protected": "PDF has a password",
+    "unreadable": "AI could not read the file",
+}
+NO_MATCH_NOTE = "no client found"
+OUT_OF_TRIES_NOTE = f"Doc Organizer: could not finish this file after {MAX_ATTEMPTS} tries."
+
+
+def keep_crm_profile(result: dict, crm_profile: Optional[str], crm_liability: Optional[str]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Profile and liability to save, and the clash (OTHER_CLIENT / OTHER_LIABILITY / None).
+    A profile or liability a person set on the row is never replaced: the AI's other answer stays only
+    in Mongo (files.ai, written by cdszone2). The AI liability is dropped when it belongs to another client."""
+    ai_profile, ai_liability = clean_id(result.get("ProfileId")), clean_id(result.get("LiabilityId"))
+    other_client = bool(crm_profile and ai_profile and ai_profile != crm_profile)
+    profile_id = crm_profile or ai_profile
+    if crm_liability:
         liability_id = crm_liability
-    return profile_id, liability_id
+    else:
+        liability_id = None if other_client else ai_liability
+    if other_client:
+        return profile_id, liability_id, OTHER_CLIENT
+    if crm_liability and ai_liability and ai_liability != crm_liability:
+        return profile_id, liability_id, OTHER_LIABILITY
+    return profile_id, liability_id, None
 
 
-def get_saved_status(ai_status) -> int:
-    """CRM status for a saved answer: the one cdszone2 sent, or Processed when it sent none or one that
-    would leave the row in the queue (Unmapped / Pending) and block the oldest-first sync."""
-    try:
-        status = int(ai_status)
-    except (TypeError, ValueError):
-        return PROCESSED
-    return PROCESSED if status in (UNMAPPED, PENDING) else status
+def get_review_why(clash: Optional[str], match_by: Optional[str], confidence: Optional[float]) -> str:
+    if clash:
+        return clash
+    text = f"match by {str(match_by or 'none').replace('_', ' ')}"
+    return f"{text}, confidence {confidence:.2f}" if confidence is not None else text
+
+
+def pick_crm_status(result: dict, profile_id: Optional[str], liability_id: Optional[str], category: Optional[str],
+                    clash: Optional[str], match_by: Optional[str], can_transfer: bool) -> Tuple[int, Optional[str], bool]:
+    """(CRM status, tag for the description, transfer it here). Status 2 keeps its v1 meaning:
+    crm-document-transferrer moves every status-2 row with a liability and runs its document actions,
+    so only a sure answer (auto / auto_sample, no clash) with an enrolled liability gets it, or a sure
+    profile-only answer this run transfers itself. Every other row goes to status 3 with the reason."""
+    if not profile_id:
+        reason = NO_MATCH_NOTES.get(result.get("no_match_reason") or "", NO_MATCH_NOTE)
+        return UNKNOWN, f"Doc Organizer: {reason}.", False
+    if result.get("route") not in SAVE_ROUTES or clash:
+        return UNKNOWN, f"[REVIEW] {get_review_why(clash, match_by, result.get('confidence'))}.", False
+    sample_tag = "[SAMPLE]" if result.get("route") == AUTO_SAMPLE else None
+    if liability_id:
+        if str(result.get("status") or "").strip() == str(PROCESSED):
+            return PROCESSED, sample_tag, False
+        return UNKNOWN, "[REVIEW] liability not enrolled.", False
+    if clean_id(category) not in NO_LIABILITY_CATEGORIES:
+        return UNKNOWN, "[REVIEW] no liability found.", False
+    if can_transfer:
+        return PROCESSED, sample_tag, True
+    return UNKNOWN, "[REVIEW] profile only, transfer by hand.", False
+
+
+def add_tag(tag: Optional[str], text: Optional[str]) -> Optional[str]:
+    return " ".join(part for part in (tag, (text or "").strip()) if part) or None
 
 
 class StepError(RuntimeError):
@@ -107,9 +153,10 @@ class DocOrgFlow:
     """
     v2 run, unmapped documents only: Pass 1 syncs unmapped documents into Mongo; Pass 2 splits the to-do files
     between N workers in code; each worker checks junk without AI and sends needed/unsure files to cdszone2 v2.
-    Both modes save the AI fields for every route; a "review" result goes to Processed for a human to check.
-    A file the AI cannot read, or one out of tries, goes to Unknown.
-    Shadow mode (settings.mode != "live") also never deletes junk.
+    Both modes save the AI fields; only a sure answer with an enrolled liability goes to Processed (status 2).
+    Review answers, files with no profile, junk-like (unsure) files, files the AI cannot read and files
+    out of tries go to Unknown (status 3) with the reason in the description.
+    Shadow mode (settings.mode != "live") only never deletes junk.
     """
 
     def __init__(
@@ -251,6 +298,9 @@ class DocOrgFlow:
             if check["verdict"] == JUNK:
                 line["skip_reason"] = "junk"
                 done = self.handle_junk(file_id, settings, mode, crm)
+            elif check["verdict"] == UNSURE:
+                line["skip_reason"] = "junk_like"
+                done = self.handle_unsure(file_id, check, crm, row)
             else:
                 done = self.handle_needed(file_id, mail_id, file_buf, mime_type or info["mime"], info, settings, crm, cds, line, counts, row)
         except Exception as e:
@@ -265,7 +315,7 @@ class DocOrgFlow:
             except Exception as store_error:
                 print(json.dumps({"event": "mark_failed_failed", "file_id": file_id, "error": short_error(store_error)}))
             if last_try:
-                note = e.note if give_up else None
+                note = e.note if give_up else OUT_OF_TRIES_NOTE
                 done = self.set_unknown(file_id, crm, row, note)
         finally:
             if pending and not done:
@@ -291,6 +341,7 @@ class DocOrgFlow:
                     return False
             description = note if note and not (row.get("description") or "").strip() else None
             if crm.set_status(file_id, UNKNOWN, row, description=description) is not None:
+                self.store.save_crm_write(file_id, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN})
                 return True
             print(json.dumps({"event": "set_unknown_failed", "file_id": file_id}))
         except Exception as e:
@@ -307,6 +358,15 @@ class DocOrgFlow:
         self.store.finish_file(file_id, JUNK_REMOVED, {"action": "none", "ok": True, "error": None})
         return False
 
+    def handle_unsure(self, file_id: str, check: dict, crm: SSICRMService, row: dict) -> bool:
+        """A file that looks like junk but has no active junk hash rule: the AI is not paid for it.
+        The row goes to Unknown with the junk reasons, so a person keeps or retains it."""
+        note = f"Doc Organizer: looks like junk ({', '.join(check.get('reasons') or [])}), not sent to the AI."
+        if not self.set_unknown(file_id, crm, row, note):
+            raise StepError("set_unknown failed")
+        self.store.finish_file(file_id, NEEDS_REVIEW, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN})
+        return True
+
     def handle_needed(
         self,
         file_id: str,
@@ -322,9 +382,9 @@ class DocOrgFlow:
         row: dict,
     ) -> bool:
         """Returns True when the CRM row was written. The profile the CRM row already has goes to cdszone2
-        as a hint. Every route writes the AI title / category / profile / liability; a field the AI left
-        empty keeps the row's own value. A "review" answer goes to Processed (stage needs_review), so the
-        learn job can learn from what a human changes later."""
+        as a hint. Every route writes the AI title / category, and the profile / liability from
+        keep_crm_profile; a field the AI left empty keeps the row's own value. pick_crm_status sets the
+        status and the tag put in front of the AI description ([REVIEW] / [SAMPLE] / the no-match reason)."""
         file_type = get_file_type(info["name"])
         if file_type not in {get_file_type(f".{t}") for t in settings.get("read_types") or ()}:
             raise BadFile(f"file type '.{file_type}' not in read_types", BAD_FILE_NOTE)
@@ -339,21 +399,48 @@ class DocOrgFlow:
         result = cds.normalize_v2_payload(payload)
         line.update(route=result["route"], confidence=result["confidence"], decision_by=result["decision_by"])
         counts.add(result["route"] or "no_route")
-        description = self.store.get_ai_description(file_id)
+        ai_note = self.store.get_ai_note(file_id)
 
-        is_sure = result["route"] in SAVE_ROUTES
-        crm_status = get_saved_status(result.get("status")) if is_sure else PROCESSED
-        profile_id, liability_id = keep_crm_profile(result, crm_profile, crm_liability)
-        saved = crm.save_changes(
-            document_id=file_id,
-            profile_id=profile_id,
-            liability_id=liability_id,
-            title=result.get("title") or row.get("title") or info["name"],
-            category=result.get("category_uuid") or row.get("category") or "",
-            status=crm_status,
-            description=description,
-        )
-        if saved is None:
+        profile_id, liability_id, clash = keep_crm_profile(result, crm_profile, crm_liability)
+        category = result.get("category_uuid") or row.get("category") or ""
+        can_transfer = bool(settings.get("transfer_profile_only_on"))
+        crm_status, tag, transfer = pick_crm_status(result, profile_id, liability_id, category, clash, ai_note.get("match_by"), can_transfer)
+        fields = {
+            "document_id": file_id,
+            "profile_id": profile_id,
+            "liability_id": liability_id,
+            "title": result.get("title") or row.get("title") or info["name"],
+            "category": category,
+            "status": crm_status,
+            "description": add_tag(tag, ai_note.get("description_short")),
+        }
+        line.update(crm_status=crm_status, clash=clash)
+        if crm.save_changes(**fields) is None:
             raise StepError("save_changes failed")
-        self.store.finish_file(file_id, SAVED if is_sure else NEEDS_REVIEW, {"action": "saved", "ok": True, "error": None})
+        crm_write = {"action": "saved", "ok": True, "error": None, "status": crm_status,
+                     "saved": {"profile_id": clean_id(profile_id), "liability_id": clean_id(liability_id), "category_uuid": clean_id(category)}}
+        if transfer:
+            crm_write["transfer"] = self.transfer_profile_only(fields, ai_note, crm, counts)
+            crm_status = PROCESSED if crm_write["transfer"] == "ok" else UNKNOWN
+            crm_write["status"] = crm_status
+        counts.add(f"crm_status_{crm_status}")
+        self.store.finish_file(file_id, SAVED if crm_status == PROCESSED else NEEDS_REVIEW, crm_write)
         return True
+
+    def transfer_profile_only(self, fields: dict, ai_note: dict, crm: SSICRMService, counts: RunCounts) -> str:
+        """A sure profile-only answer was saved as Processed (crm-document-transferrer skips rows with no
+        liability); move it to the profile here. When the transfer fails the row goes to Unknown for a person."""
+        file_id = fields["document_id"]
+        try:
+            moved, error = crm.transfer_document(file_id), None
+        except Exception as e:
+            moved, error = False, short_error(e)
+        if moved:
+            counts.add("transferred")
+            return "ok"
+        counts.add("transfer_failed")
+        print(json.dumps({"event": "transfer_failed", "file_id": file_id, "error": error}))
+        back = {**fields, "status": UNKNOWN, "description": add_tag("[REVIEW] transfer failed.", ai_note.get("description_short"))}
+        if crm.save_changes(**back) is None:
+            raise StepError("save_changes after transfer_failed failed")
+        return "failed"
