@@ -35,6 +35,10 @@ def pick_sample(info: dict) -> dict:
     return {k: info.get(k) for k in ("name", "mime", "size", "width", "height")}
 
 
+def get_write_key(shadow: bool) -> str:
+    return "crm_shadow" if shadow else "crm_write"
+
+
 class DocOrgStore:
     """Organizer-side reads and writes on the files, rules and system collections."""
 
@@ -156,16 +160,29 @@ class DocOrgStore:
     def set_stage(self, file_id: str, stage: str):
         self.files.update_one({"_id": file_id}, {"$set": {"stage": stage, "updated_at": now_utc()}})
 
-    def finish_file(self, file_id: str, stage: str, crm_write: dict):
+    def finish_file(self, file_id: str, stage: str, crm_write: dict, shadow: bool = False):
+        """shadow: nothing was sent to the CRM, so the write goes to crm_shadow and crm_write (what the
+        learn job compares with) stays untouched."""
         now = now_utc()
         self.files.update_one({"_id": file_id}, {"$set": {
-            "stage": stage, "crm_write": {**crm_write, "at": now},
+            "stage": stage, get_write_key(shadow): {**crm_write, "at": now},
             "last_error": None, "updated_at": now}})
 
-    def save_crm_write(self, file_id: str, crm_write: dict):
-        """What the organizer last wrote to the CRM row, without changing the stage."""
+    def save_crm_write(self, file_id: str, crm_write: dict, shadow: bool = False):
+        """What the organizer last wrote (or, in shadow mode, would have written) to the CRM row,
+        without changing the stage."""
         now = now_utc()
-        self.files.update_one({"_id": file_id}, {"$set": {"crm_write": {**crm_write, "at": now}, "updated_at": now}})
+        self.files.update_one({"_id": file_id}, {"$set": {get_write_key(shadow): {**crm_write, "at": now}, "updated_at": now}})
+
+    def reopen_shadow_files(self, file_ids: List[Optional[str]]) -> int:
+        """Live mode: files a shadow run finished never had their CRM row written, so the row is still in
+        the queue. They go back to the to-do list once (the AI is asked again) instead of being skipped."""
+        ids = [i for i in {clean_id(f) for f in file_ids} if i]
+        if not ids:
+            return 0
+        return self.files.update_many(
+            {"_id": {"$in": ids}, "crm_shadow": {"$exists": True}, "crm_write": {"$exists": False}},
+            {"$set": {"stage": NEW, "attempts": 0, "last_error": None, "updated_at": now_utc()}}).modified_count
 
     def mark_failed(self, file_id: str, error: str, give_up: bool = False):
         """give_up: the file can never work (cdszone2 422), so attempts jumps to MAX_ATTEMPTS and no run takes it again."""

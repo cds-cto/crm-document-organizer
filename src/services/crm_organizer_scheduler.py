@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from doc_org_fields import AUTO_SAMPLE, DOC_MIMES, JUNK, JUNK_REMOVED, NEEDS_REVIEW, NO_LIABILITY_CATEGORIES, SAVE_ROUTES, SAVED, SENT_TO_AI, UNSURE, clean_id
 from services.cdszone_services import CDSZone2Service
-from services.crm_service import PAGE_SIZE, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, SSICRMService, read_document_row
+from services.crm_service import PAGE_SIZE, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, ShadowCRM, SSICRMService, read_document_row
 from services.doc_org_store import MAX_ATTEMPTS, DocOrgStore, now_utc
 from services.junk_file_service import check_file, get_file_info
 
@@ -153,10 +153,11 @@ class DocOrgFlow:
     """
     v2 run, unmapped documents only: Pass 1 syncs unmapped documents into Mongo; Pass 2 splits the to-do files
     between N workers in code; each worker checks junk without AI and sends needed/unsure files to cdszone2 v2.
-    Both modes save the AI fields; only a sure answer with an enrolled liability goes to Processed (status 2).
+    Live mode saves the AI fields; only a sure answer with an enrolled liability goes to Processed (status 2).
     Review answers, files with no profile, junk-like (unsure) files, files the AI cannot read and files
     out of tries go to Unknown (status 3) with the reason in the description.
-    Shadow mode (settings.mode != "live") only never deletes junk.
+    Shadow mode (settings.mode != "live") is a dry run: the CRM is only read (ShadowCRM), and what live
+    mode would have written goes to files.crm_shadow in Mongo.
     """
 
     def __init__(
@@ -182,17 +183,21 @@ class DocOrgFlow:
         mode = str(settings.get("mode") or "shadow").strip().lower()
         deadline = now_utc() + timedelta(minutes=self.run_minutes)
         counts = RunCounts()
-        sync = self.sync_all(deadline, counts)
-        self.run_workers(settings, mode, deadline, counts)
+        is_live = mode == "live"
+        sync = self.sync_all(deadline, counts, is_live)
+        self.run_workers(settings, self.crm if is_live else ShadowCRM(self.crm), deadline, counts)
         return {"mode": mode, "counts": counts.counts, "errors": len(counts.errors), "sync": sync}
 
     # ------------------ Pass 1: sync ------------------
-    def sync_all(self, deadline: datetime, counts: RunCounts) -> Dict[str, Any]:
+    def sync_all(self, deadline: datetime, counts: RunCounts, is_live: bool = False) -> Dict[str, Any]:
         """Unmapped documents only. A file that came from an email keeps its mail_id; cdszone2 finds
-        the sender's profile in SQL from it."""
+        the sender's profile in SQL from it. In live mode, files only a shadow run finished are taken again."""
 
         def save_and_log(rows: List[dict]) -> int:
             added = self.store.save_files(rows)
+            reopened = self.store.reopen_shadow_files([r.get("file_id") for r in rows]) if is_live else 0
+            if reopened:
+                counts.add("reopened_shadow", reopened)
             self.log_skipped_files(rows, counts)
             return added
 
@@ -223,7 +228,7 @@ class DocOrgFlow:
         return {"pages": pages}
 
     # ------------------ Pass 2: workers ------------------
-    def run_workers(self, settings: dict, mode: str, deadline: datetime, counts: RunCounts):
+    def run_workers(self, settings: dict, crm, deadline: datetime, counts: RunCounts):
         """Reads the to-do list once and splits it between the workers in code (no lock in Mongo),
         so each file is handled at most once per run."""
         workers = max(1, int(settings.get("workers") or 1))
@@ -234,12 +239,12 @@ class DocOrgFlow:
         if todo.empty():
             return
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(self.work_loop, todo, settings, mode, deadline, counts) for _ in range(workers)]
+            futures = [pool.submit(self.work_loop, todo, settings, crm, deadline, counts) for _ in range(workers)]
             for future in futures:
                 future.result()
 
-    def work_loop(self, todo: "queue.Queue[dict]", settings: dict, mode: str, deadline: datetime, counts: RunCounts) -> int:
-        crm = self.crm.make_worker_copy()
+    def work_loop(self, todo: "queue.Queue[dict]", settings: dict, base_crm, deadline: datetime, counts: RunCounts) -> int:
+        crm = base_crm.make_worker_copy()
         cds = self.cds.make_worker_copy()
         handled = 0
         try:
@@ -249,7 +254,7 @@ class DocOrgFlow:
                 except queue.Empty:
                     break
                 self.store.add_attempt(file_doc["_id"])
-                self.handle_file(file_doc, settings, mode, crm, cds, counts)
+                self.handle_file(file_doc, settings, crm, cds, counts)
                 handled += 1
                 if self.per_doc_sleep_secs > 0:
                     time.sleep(self.per_doc_sleep_secs)
@@ -258,7 +263,7 @@ class DocOrgFlow:
             cds.http.close()
         return handled
 
-    def handle_file(self, file_doc: dict, settings: dict, mode: str, crm: SSICRMService, cds: CDSZone2Service, counts: RunCounts):
+    def handle_file(self, file_doc: dict, settings: dict, crm: SSICRMService, cds: CDSZone2Service, counts: RunCounts):
         file_id = file_doc["_id"]
         mail_id = file_doc.get("mail_id")
         first_time = not file_doc.get("check")
@@ -297,7 +302,7 @@ class DocOrgFlow:
 
             if check["verdict"] == JUNK:
                 line["skip_reason"] = "junk"
-                done = self.handle_junk(file_id, settings, mode, crm)
+                done = self.handle_junk(file_id, settings, crm)
             elif check["verdict"] == UNSURE:
                 line["skip_reason"] = "junk_like"
                 done = self.handle_unsure(file_id, check, crm, row)
@@ -341,21 +346,22 @@ class DocOrgFlow:
                     return False
             description = note if note and not (row.get("description") or "").strip() else None
             if crm.set_status(file_id, UNKNOWN, row, description=description) is not None:
-                self.store.save_crm_write(file_id, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN})
+                self.store.save_crm_write(file_id, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN}, shadow=crm.shadow)
                 return True
             print(json.dumps({"event": "set_unknown_failed", "file_id": file_id}))
         except Exception as e:
             print(json.dumps({"event": "set_unknown_failed", "file_id": file_id, "error": short_error(e)}))
         return False
 
-    def handle_junk(self, file_id: str, settings: dict, mode: str, crm: SSICRMService) -> bool:
-        """Returns True when the CRM document is gone (no pending flag to clear)."""
-        if mode == "live" and settings.get("junk_delete_on"):
+    def handle_junk(self, file_id: str, settings: dict, crm: SSICRMService) -> bool:
+        """Returns True when the CRM document is gone (no pending flag to clear). Deleted only when
+        junk_delete_on; in shadow mode ShadowCRM sends nothing and crm_shadow shows the delete."""
+        if settings.get("junk_delete_on"):
             if not crm.delete_document(file_id):
                 raise StepError("delete_document failed")
-            self.store.finish_file(file_id, JUNK_REMOVED, {"action": "deleted", "ok": True, "error": None})
+            self.store.finish_file(file_id, JUNK_REMOVED, {"action": "deleted", "ok": True, "error": None}, shadow=crm.shadow)
             return True
-        self.store.finish_file(file_id, JUNK_REMOVED, {"action": "none", "ok": True, "error": None})
+        self.store.finish_file(file_id, JUNK_REMOVED, {"action": "none", "ok": True, "error": None}, shadow=crm.shadow)
         return False
 
     def handle_unsure(self, file_id: str, check: dict, crm: SSICRMService, row: dict) -> bool:
@@ -364,7 +370,7 @@ class DocOrgFlow:
         note = f"Doc Organizer: looks like junk ({', '.join(check.get('reasons') or [])}), not sent to the AI."
         if not self.set_unknown(file_id, crm, row, note):
             raise StepError("set_unknown failed")
-        self.store.finish_file(file_id, NEEDS_REVIEW, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN})
+        self.store.finish_file(file_id, NEEDS_REVIEW, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN}, shadow=crm.shadow)
         return True
 
     def handle_needed(
@@ -424,7 +430,7 @@ class DocOrgFlow:
             crm_status = PROCESSED if crm_write["transfer"] == "ok" else UNKNOWN
             crm_write["status"] = crm_status
         counts.add(f"crm_status_{crm_status}")
-        self.store.finish_file(file_id, SAVED if crm_status == PROCESSED else NEEDS_REVIEW, crm_write)
+        self.store.finish_file(file_id, SAVED if crm_status == PROCESSED else NEEDS_REVIEW, crm_write, shadow=crm.shadow)
         return True
 
     def transfer_profile_only(self, fields: dict, ai_note: dict, crm: SSICRMService, counts: RunCounts) -> str:

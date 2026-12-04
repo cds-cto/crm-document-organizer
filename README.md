@@ -37,7 +37,7 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
         category / description, because the CRM PUT overwrites every field)
         preview -> download -> sha256 + size / image size / pdf pages
         junk check (hash rule + score, no AI)
-          junk          -> shadow: record only | live + junk_delete_on: DELETE in SSICRM
+          junk          -> junk_delete_on: DELETE in SSICRM (live only) | off: record only
           unsure        -> no AI call: status 3 (Unknown), stage needs_review, the junk reasons in the
                            description when it is empty ("Doc Organizer: looks like junk (...)")
           needed        -> file type not in settings.read_types: bad file, no AI call (see below)
@@ -48,7 +48,7 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
                            profile_id = the profile the CRM row already has (hint for the SQL search);
                            a profile or liability a person set on the row is never replaced: the AI's
                            other answer stays only in Mongo (files.ai) and the row goes to review
-                           shadow and live: every route saves the AI title / category / profile /
+                           live: every route saves the AI title / category / profile /
                            liability + description (a field the AI left empty keeps the row's value);
                            the CRM status and a tag in front of the description follow the status table below
                            title: pending / clear pending send back the CRM row title (crm.title);
@@ -116,7 +116,7 @@ the learn job uses to propose junk candidates.
 
 | Collection        | One document per | Organizer writes |
 | ----------------- | ---------------- | ---------------- |
-| `crm-doc-organizer-files`   | UnMappedDocument (`_id` = document id, lower-case) | sync fields, `file`, `check`, `crm_write`, `stage`, `attempts`; learn job: `truth`, `memory.label`, `memory.strength` |
+| `crm-doc-organizer-files`   | UnMappedDocument (`_id` = document id, lower-case) | sync fields, `file`, `check`, `crm_write` (live) / `crm_shadow` (shadow, never read by the learn job), `stage`, `attempts`; learn job: `truth`, `memory.label`, `memory.strength` |
 | `crm-doc-organizer-rules`   | learned key (`<key_type>:<key_value>:<target_type>`) | hash counters; learn job rules with `set_by = "learner"` |
 | `crm-doc-organizer-system`  | `settings` doc | thresholds and versions (see below) |
 
@@ -147,8 +147,8 @@ Read at the start of every run; created with these defaults when missing:
 
 | Key | Default | Meaning |
 | --- | ------- | ------- |
-| `mode` | `shadow` | `shadow`: delete no junk. `live`: also delete junk when `junk_delete_on`. Shadow is not a dry run: both modes write the CRM rows as in "CRM status after a run" |
-| `junk_delete_on` | `false` | Live mode only: delete junk documents in SSICRM |
+| `mode` | `shadow` | `shadow`: dry run. The CRM is only read (search, read row, preview, download); nothing is written (no pending, save, status, transfer or delete), but the AI is still called. What live mode would have written goes to `crm_shadow` on the file, and each skipped write is logged as `crm_write_skipped`. `live`: writes the CRM rows as in "CRM status after a run". A file a shadow run finished whose row is still in the CRM queue is taken again by the first live run that sees it (counted as `reopened_shadow`; the AI is asked again) |
+| `junk_delete_on` | `false` | Delete junk documents in SSICRM (live mode; in shadow mode `crm_shadow` only shows the delete) |
 | `transfer_profile_only_on` | `false` | Let the organizer transfer a sure profile-only answer whose category has no liability (`NO_LIABILITY_CATEGORIES`: Bank Statements, POA, NPOA, WPOA, Form 1099, Other). cdszone2 `PUT /settings` does not accept this key yet: set it in Mongo |
 | `workers` | `4` | Parallel workers in Pass 2 |
 | `read_types` | `pdf, png, jpg, jpeg, gif, webp` | File name extensions the AI can read, read by the organizer and cdszone2. Other files skip the AI and go to status 3 (Unknown) |

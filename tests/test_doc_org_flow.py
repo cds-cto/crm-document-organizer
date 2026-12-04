@@ -6,7 +6,8 @@ import pytest
 from conftest import image_bytes, pdf_bytes
 from services.cdszone_services import CDSZone2Service
 from services.crm_organizer_scheduler import DocOrgFlow
-from services.crm_service import PAGE_SIZE
+from doc_org_fields import NO_LIABILITY_CATEGORIES
+from services.crm_service import PAGE_SIZE, ShadowCRM
 
 class FakeSession:
     def close(self):
@@ -15,6 +16,8 @@ class FakeSession:
 
 class FakeCrm:
     """Stands in for SSICRMService; records every write call."""
+    shadow = False
+
     def __init__(self, files, profiles=None):
         self.files = files                       # {doc_id: (name, mime, bytes)}
         self.profiles = profiles or {}           # {doc_id: (profileId, liabilityId)} already on the CRM row
@@ -124,7 +127,7 @@ class FakeCds:
                              "route": self.route.upper(), "decision_by": "ai", "no_match_reason": self.no_match_reason}
 
 
-def make_flow(store, files, route="auto", mode="shadow", junk_delete_on=False, workers=2):
+def make_flow(store, files, route="auto", mode="live", junk_delete_on=False, workers=2):
     store.get_settings()
     store.system.update_one({"_id": "settings"}, {"$set": {"mode": mode, "junk_delete_on": junk_delete_on,
                                                            "workers": workers}})
@@ -146,7 +149,67 @@ def files():
     return {"pixel": ("image001.gif", "image/gif", gif), "offer": ("offer.pdf", "application/pdf", pdf_bytes())}
 
 
-def test_shadow_run_records_junk_deletes_nothing_and_saves_needed(store, files):
+def test_shadow_run_writes_nothing_to_crm_and_keeps_the_plan_in_mongo(store, files, capsys):
+    mark_hash_junk(store, files["pixel"][2])
+    flow, crm, cds = make_flow(store, files, mode="shadow", junk_delete_on=True)
+    summary = flow.run_once()
+
+    assert crm.calls == [] and crm.saved == {}                # not one CRM write
+    assert cds.file_calls == ["offer"]                       # the AI still runs; junk never reaches it
+    pixel = store.files.find_one({"_id": "pixel"})
+    assert pixel["stage"] == "junk_removed" and "crm_write" not in pixel
+    assert pixel["crm_shadow"]["action"] == "deleted"        # what live mode would have done
+    offer = store.files.find_one({"_id": "offer"})
+    assert offer["stage"] == "saved" and "crm_write" not in offer
+    assert offer["crm_shadow"]["action"] == "saved" and offer["crm_shadow"]["status"] == 2
+    assert offer["crm_shadow"]["saved"] == {"profile_id": "p1", "liability_id": "l1", "category_uuid": "c1"}
+    skipped = [json.loads(x) for x in capsys.readouterr().out.splitlines() if "crm_write_skipped" in x]
+    assert {(x["action"], x["file_id"]) for x in skipped} == {("set_pending", "pixel"), ("delete_document", "pixel"),
+                                                             ("set_pending", "offer"), ("save_changes", "offer")}
+    assert summary["mode"] == "shadow"
+
+
+@pytest.mark.parametrize("route", ["review", "auto"])
+def test_shadow_run_never_writes_unknown_or_transfer(store, files, route):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route=route, mode="shadow")
+    store.system.update_one({"_id": "settings"}, {"$set": {"transfer_profile_only_on": True}})
+    cds.liability, cds.category = None, sorted(NO_LIABILITY_CATEGORIES)[0]
+    flow.run_once()
+    assert crm.calls == []
+    assert store.files.find_one({"_id": "offer"})["crm_shadow"]["status"] in (2, 3)
+
+
+def test_shadow_run_out_of_tries_writes_nothing(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, mode="shadow")
+    cds.status = 500
+    store.files.insert_one({"_id": "offer", "stage": "new", "attempts": 4})
+    flow.run_once()
+    assert crm.calls == []
+    assert store.files.find_one({"_id": "offer"})["crm_shadow"]["status"] == 3
+
+
+def test_shadow_crm_blocks_calls_it_does_not_know():
+    with pytest.raises(AttributeError):
+        ShadowCRM(FakeCrm({})).post_search
+
+
+def test_live_run_takes_files_a_shadow_run_finished_again(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, mode="shadow")
+    flow.run_once()
+    assert crm.calls == []
+
+    store.system.update_one({"_id": "settings"}, {"$set": {"mode": "live"}})
+    summary = flow.run_once()
+    assert summary["counts"]["reopened_shadow"] == 1
+    assert crm.did("save", "offer") and cds.file_calls == ["offer", "offer"]
+    offer = store.files.find_one({"_id": "offer"})
+    assert offer["crm_write"]["action"] == "saved" and offer["stage"] == "saved"
+
+    flow.run_once()                                          # a live-written file is never reopened
+    assert cds.file_calls == ["offer", "offer"]
+
+
+def test_live_run_records_junk_deletes_nothing_when_switch_is_off_and_saves_needed(store, files):
     mark_hash_junk(store, files["pixel"][2])
     flow, crm, cds = make_flow(store, files)
     summary = flow.run_once()
@@ -170,7 +233,7 @@ def test_shadow_run_records_junk_deletes_nothing_and_saves_needed(store, files):
 
     assert summary["counts"]["junk"] == 1 and summary["counts"]["needed"] == 1
     assert summary["sync"]["files"] == {"pages": 1}
-    assert summary["mode"] == "shadow"
+    assert summary["mode"] == "live"
 
 
 def test_next_run_logs_why_finished_files_are_skipped(store, files, capsys):
@@ -197,9 +260,8 @@ def test_live_run_deletes_junk_only_when_switch_is_on(store, files):
     assert store.files.find_one({"_id": "pixel"})["crm_write"]["action"] == "deleted"
 
 
-@pytest.mark.parametrize("mode", ["live", "shadow"])
-def test_review_route_saves_ai_fields_and_goes_to_unknown_with_why(store, files, mode):
-    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review", mode=mode)
+def test_review_route_saves_ai_fields_and_goes_to_unknown_with_why(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route="review")
     real_classify = cds.classify_file
 
     def classify_and_write_ai(*args, **kwargs):
@@ -577,8 +639,8 @@ def test_row_no_longer_in_queue_is_left_alone(store, files):
     flow, crm, cds = make_flow(store, {"offer": files["offer"]})
     real_sync = flow.sync_all
 
-    def sync_then_human_takes_it(deadline, counts):
-        out = real_sync(deadline, counts)
+    def sync_then_human_takes_it(deadline, counts, is_live=False):
+        out = real_sync(deadline, counts, is_live)
         crm.row_status["offer"] = 4
         return out
 

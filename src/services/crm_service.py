@@ -65,6 +65,7 @@ class SSICRMService:
     """
     Encapsulates all interactions with SSICRM.
     """
+    shadow = False
 
     def __init__(self):
         self.r = requests.Session()
@@ -274,3 +275,50 @@ class SSICRMService:
     def _require_auth(self):
         if not self.token:
             raise RuntimeError("Not authenticated to SSICRM. Call login() first.")
+
+
+class ShadowCRM:
+    """Shadow mode: reads go to the CRM, writes are never sent. Every write answers as if it worked, so the
+    flow runs as in live mode and keeps what it would have written in Mongo (files.crm_shadow).
+    Only the calls in READS reach the CRM; any other call fails, so a new write method cannot slip through."""
+    shadow = True
+    READS = frozenset({"read_document", "preview_document", "download_file", "search_unmapped_documents", "r"})
+
+    def __init__(self, crm: SSICRMService):
+        self.crm = crm
+
+    def __getattr__(self, name: str):
+        if name in ShadowCRM.READS:
+            return getattr(self.crm, name)
+        raise AttributeError(f"ShadowCRM does not allow CRM call '{name}'")
+
+    def make_worker_copy(self) -> "ShadowCRM":
+        return ShadowCRM(self.crm.make_worker_copy())
+
+    @staticmethod
+    def skip_write(action: str, document_id: str, status: Optional[int] = None):
+        print(json.dumps({"event": "crm_write_skipped", "action": action, "file_id": document_id, "status": status}))
+
+    def set_pending(self, document_id: str, row: Dict[str, Any]) -> Dict[str, Any]:
+        self.skip_write("set_pending", document_id, PENDING)
+        return {}
+
+    def clear_pending(self, document_id: str, row: Dict[str, Any]) -> Dict[str, Any]:
+        self.skip_write("clear_pending", document_id, UNMAPPED)
+        return {}
+
+    def set_status(self, document_id: str, status: int, row: Dict[str, Any], description: Optional[str] = None) -> Dict[str, Any]:
+        self.skip_write("set_status", document_id, status)
+        return {}
+
+    def save_changes(self, document_id: str, status: int, **fields) -> Dict[str, Any]:
+        self.skip_write("save_changes", document_id, status)
+        return {}
+
+    def delete_document(self, document_id: str) -> bool:
+        self.skip_write("delete_document", document_id)
+        return True
+
+    def transfer_document(self, document_id: str) -> bool:
+        self.skip_write("transfer_document", document_id, TRANSFERRED)
+        return True
