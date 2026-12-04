@@ -217,6 +217,34 @@ def test_retained_file_the_ai_cannot_read_makes_its_hash_active_junk(store, caps
     assert counts["removed_seen"] == 1 and counts["hash_junk_from_removed"] == 1 and counts["removed_read_type"] == 0
 
 
+def test_file_the_organizer_retained_itself_is_not_learned_as_a_persons_choice(store, capsys):
+    rule = add_removed(store, "r1", "invite.ics", "text/calendar", "9" * 64)
+    store.files.update_one({"_id": "r1"}, {"$set": {"crm_write.action": "retained"}})
+    assert run(store, FakeCrm(removed=["r1"])) == 0
+    assert store.rules.find_one({"_id": rule["_id"]})["status"] == "candidate"
+    counts = last_event(capsys)["counts"]
+    assert counts["removed_by_organizer"] == 1 and counts["hash_junk_from_removed"] == 0
+
+
+def test_second_learn_run_does_nothing_while_the_lock_is_held(store, three_rights, capsys):
+    assert store.take_lock("learn_lock", 60, "other-run")
+    assert run_learn(store, three_rights, None) == 0
+    assert last_event(capsys) == {"event": "learn_skipped", "reason": "another_run_holds_the_lock"}
+    assert store.system.find_one({"_id": "learn_lock"})["owner"] == "other-run"
+
+
+def test_learn_run_releases_its_lock_and_takes_an_expired_one(store, three_rights):
+    store.system.insert_one({"_id": "learn_lock", "owner": "dead-run", "until": now_utc() - timedelta(minutes=1)})
+    assert run_learn(store, three_rights, None) == 0
+    assert store.system.find_one({"_id": "learn_lock"}) is None
+
+
+def test_dry_run_learn_takes_no_lock(store, three_rights):
+    assert store.take_lock("learn_lock", 60, "other-run")
+    assert run_learn(store, three_rights, None, dry_run=True) == 0
+    assert store.system.find_one({"_id": "learn_lock"})["owner"] == "other-run"
+
+
 @pytest.mark.parametrize("name, mime", [
     ("photo.JPG", "image/jpeg"),                  # in read_types: staff also retain real client photos
     ("statement.pdf", "application/pdf"),

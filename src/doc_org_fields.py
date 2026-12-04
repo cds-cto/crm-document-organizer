@@ -65,7 +65,9 @@ MAX_DOMAINS = 200
 
 DEFAULT_SETTINGS = {
     "mode": "shadow",
-    "junk_delete_on": False,
+    # Junk goes to Retention (CRM status 6, staff can undo it). Off: junk goes to Unknown with its reasons.
+    # The organizer never deletes a document.
+    "junk_retain_on": False,
     # A sure answer with a profile, no liability and a category in NO_LIABILITY_CATEGORIES is
     # transferred by the organizer itself (crm-document-transferrer skips rows with no liability).
     "transfer_profile_only_on": False,

@@ -1,3 +1,6 @@
+import os
+
+
 # ********** GCP Secret Manager **********
 class GCP_SECRET:
     # format: user:password
@@ -16,11 +19,16 @@ class GCP_SECRET:
         GCP_SECRET_VALUE = None
 
 
-# ********** App Settings (not secret, production) **********
+def get_url(name: str, default: str) -> str:
+    """Base URL from env `name`, or the production default. main.print_targets logs it on every run."""
+    return (os.getenv(name) or "").strip().rstrip("/") or default
+
+
+# ********** App Settings (not secret) **********
 class APP_SETTING:
-    SSICRM_URL = "https://ssiapi.com/api"  # production
-    # SSICRM_URL = "https://ssi-crm.com/api"  # Staging
-    CDS_V2_URL = "https://api.cdszone2.com/api/organizer/v2"
-    # CDS_V2_URL = "http://host.docker.internal:80/api/organizer/v2"  # local cdszone2 seen from the organizer container
+    # Production by default. Staging / local: set the env, e.g. SSICRM_URL=https://ssi-crm.com/api and
+    # CDS_V2_URL=http://host.docker.internal:80/api/organizer/v2 (local cdszone2 seen from the container).
+    SSICRM_URL = get_url("SSICRM_URL", "https://ssiapi.com/api")
+    CDS_V2_URL = get_url("CDS_V2_URL", "https://api.cdszone2.com/api/organizer/v2")
     MONGO_DB = "cts-database"
     DOC_ORG_PREFIX = "crm-doc-organizer-"  # same as cdszone2 [DOC_ORG] collection_prefix

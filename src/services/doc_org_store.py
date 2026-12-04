@@ -1,5 +1,5 @@
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 
 import certifi
@@ -108,7 +108,33 @@ class DocOrgStore:
         if not ids:
             return []
         return list(self.files.find({"_id": {"$in": ids}, "stage": {"$in": list(FILE_DONE_STAGES)}},
-                                    {"stage": 1, "mail_id": 1, "file.name": 1}))
+                                    {"stage": 1, "mail_id": 1}))
+
+    def count_open_files(self, file_ids: List[Optional[str]]) -> int:
+        """Files from this sync page that still need work (not finished, tries left)."""
+        ids = [i for i in {clean_id(f) for f in file_ids} if i]
+        if not ids:
+            return 0
+        return self.files.count_documents({"_id": {"$in": ids}, "stage": {"$in": ACTIVE_STAGES},
+                                           "attempts": {"$lt": MAX_ATTEMPTS}})
+
+    # ------------------ Run lock ------------------
+    def take_lock(self, name: str, minutes: float, owner: str) -> bool:
+        """A lease in the system collection, so two runs of the same job never overlap. True when this run
+        holds it now. A lease whose `until` has passed (a run that died) is taken over."""
+        now = now_utc()
+        lease = {"type": "lock", "owner": owner, "taken_at": now, "until": now + timedelta(minutes=minutes)}
+        if self.system.update_one({"_id": name, "until": {"$lt": now}}, {"$set": lease}).matched_count:
+            return True
+        try:
+            self.system.insert_one({"_id": name, **lease})
+        except DuplicateKeyError:
+            return False
+        return True
+
+    def release_lock(self, name: str, owner: str):
+        """Only the run that holds the lease removes it."""
+        self.system.delete_one({"_id": name, "owner": owner})
 
     # ------------------ Work queue ------------------
     def find_files_to_do(self, fresh_since: datetime) -> List[dict]:

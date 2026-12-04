@@ -16,7 +16,13 @@ PENDING = 1  # the organizer is working on it
 PROCESSED = 2  # a sure answer with an enrolled liability: crm-document-transferrer moves it and runs its actions
 UNKNOWN = 3  # a human must look at it: review answer, no profile, junk-like file, bad file or out of tries
 TRANSFERRED = 4  # a human (or the organizer) moved the file to a profile
-REMOVED = 6  # Retention: a human moved the file out of the queue (retentionBy is set)
+REMOVED = 6  # Retention: a human, or the organizer for junk (junk_retain_on), moved the file out of the queue
+# download_file stops here: cdszone2 takes at most 25 MB, and a huge file must not fill the worker's memory.
+MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+
+
+class FileTooBig(RuntimeError):
+    """The file is bigger than MAX_DOWNLOAD_BYTES; the download was stopped."""
 
 
 def first_value(row: Dict[str, Any], *names: str) -> Any:
@@ -225,13 +231,15 @@ class SSICRMService:
             return text
         return text[: MAX_DESCRIPTION_LENGTH - 3].rstrip() + "..."
 
-    def delete_document(self, document_id: str) -> bool:
+    def retain_document(self, document_id: str) -> bool:
+        """Moves the document to Retention (status 6); staff can bring it back. The CRM refuses a row that
+        is Pending, Transferred or already in Retention, so the caller puts it back in the queue first."""
         self._require_auth()
-        headers = {"authorization": f"Bearer {self.token}"}
-        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/{document_id}"
-        res = self.r.delete(url, headers=headers, timeout=60)
-        if res.status_code not in (200, 204):
-            print(f"Failed to delete document {document_id}. Status code: {res.status_code}; Body: {res.text[:400]}")
+        headers = {"Content-Type": "application/json", "authorization": f"Bearer {self.token}"}
+        url = f"{SSICRM_MAIN_URL}/UnMappedDocument/retain/{document_id}"
+        res = self.r.post(url, headers=headers, timeout=60)
+        if res.status_code != 200:
+            print(f"Failed to retain document {document_id}. Status code: {res.status_code}; Body: {res.text[:400]}")
             return False
         return True
 
@@ -247,9 +255,13 @@ class SSICRMService:
         return True
 
     # ------------------ Download helper ------------------
-    def download_file(self, file_url: str) -> Tuple[io.BytesIO, str, str]:
+    def download_file(self, file_url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> Tuple[io.BytesIO, str, str]:
+        """Raises FileTooBig as soon as the size header or the bytes read pass max_bytes."""
         with self.r.get(file_url, stream=True, timeout=120) as resp:
             resp.raise_for_status()
+            size = resp.headers.get("Content-Length") or ""
+            if size.isdigit() and int(size) > max_bytes:
+                raise FileTooBig(f"file is {int(size)} bytes, limit {max_bytes}")
             cd = resp.headers.get("Content-Disposition", "")
             filename = None
             if "filename=" in cd:
@@ -267,6 +279,8 @@ class SSICRMService:
             for chunk in resp.iter_content(chunk_size=1024 * 1024):
                 if chunk:
                     buf.write(chunk)
+                    if buf.tell() > max_bytes:
+                        raise FileTooBig(f"file is over {max_bytes} bytes")
             buf.seek(0)
 
             return buf, filename, mime_type
@@ -315,8 +329,8 @@ class ShadowCRM:
         self.skip_write("save_changes", document_id, status)
         return {}
 
-    def delete_document(self, document_id: str) -> bool:
-        self.skip_write("delete_document", document_id)
+    def retain_document(self, document_id: str) -> bool:
+        self.skip_write("retain_document", document_id, REMOVED)
         return True
 
     def transfer_document(self, document_id: str) -> bool:

@@ -106,6 +106,7 @@ class DocOrgLearnService:
             "hash_junk_candidates": 0,
             "removed_seen": 0,
             "removed_read_type": 0,
+            "removed_by_organizer": 0,
             "hash_junk_from_removed": 0,
             "hash_junk_already": 0,
         }
@@ -269,7 +270,8 @@ class DocOrgLearnService:
         self.tidy_hash_domains()
 
     def junk_removed_hashes(self, start_at, end_at, read_types):
-        """A file a human moved to Retention in the window makes its hash rule active junk, but only when its
+        """A file a human moved to Retention in the window (not one the organizer retained itself:
+        removed_by_organizer) makes its hash rule active junk, but only when its
         type is not in read_types and not a document type (DOC_MIMES): staff also retain real client photos and
         PDFs (duplicates), so those are skipped (removed_read_type). The hash and type come from the file's own
         record. A hash that is already active junk is counted as hash_junk_already; other active rules and
@@ -278,7 +280,10 @@ class DocOrgLearnService:
         self.counts["removed_seen"] += len(ids)
         for chunk in chunks(sorted(ids), WRITE_BATCH):
             shas = set()
-            for f in self.store.files.find({"_id": {"$in": chunk}}, {"file.sha256": 1, "file.name": 1, "file.mime": 1}):
+            for f in self.store.files.find({"_id": {"$in": chunk}}, {"file.sha256": 1, "file.name": 1, "file.mime": 1, "crm_write.action": 1}):
+                if (f.get("crm_write") or {}).get("action") == "retained":
+                    self.counts["removed_by_organizer"] += 1   # the organizer retained it: not a person's choice
+                    continue
                 file = f.get("file") or {}
                 if file.get("mime") in DOC_MIMES or is_read_type(file.get("name"), read_types):
                     self.counts["removed_read_type"] += 1

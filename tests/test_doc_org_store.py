@@ -73,3 +73,24 @@ def test_settings_created_once_and_merged_with_defaults(store):
     assert settings["workers"] == 8
     assert settings["junk"]["score_min"] == 6
     assert store.system.count_documents({"type": "settings"}) == 1
+
+
+def test_lock_is_held_until_released_or_expired(store):
+    from datetime import timedelta
+    from services.doc_org_store import now_utc
+    assert store.take_lock("run_lock", 10, "a") is True
+    assert store.take_lock("run_lock", 10, "b") is False        # held
+    store.release_lock("run_lock", "b")                         # only the holder releases
+    assert store.take_lock("run_lock", 10, "b") is False
+    store.release_lock("run_lock", "a")
+    assert store.take_lock("run_lock", 10, "b") is True         # free
+    store.system.update_one({"_id": "run_lock"}, {"$set": {"until": now_utc() - timedelta(seconds=1)}})
+    assert store.take_lock("run_lock", 10, "c") is True         # expired: taken over
+    assert store.system.find_one({"_id": "run_lock"})["owner"] == "c"
+    assert store.take_lock("learn_lock", 10, "a") is True       # each job has its own lock
+
+
+def test_count_open_files_ignores_finished_and_out_of_tries(store):
+    store.files.insert_many([{"_id": "new", "stage": "new", "attempts": 0}, {"_id": "done", "stage": "saved", "attempts": 1},
+                             {"_id": "dead", "stage": "failed", "attempts": 5}, {"_id": "retry", "stage": "failed", "attempts": 2}])
+    assert store.count_open_files(["NEW", "done", "dead", "retry", "unknown", None]) == 2

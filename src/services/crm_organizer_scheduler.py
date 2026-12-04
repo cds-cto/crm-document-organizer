@@ -4,17 +4,24 @@ import queue
 import re
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from doc_org_fields import AUTO_SAMPLE, DOC_MIMES, JUNK, JUNK_REMOVED, NEEDS_REVIEW, NO_LIABILITY_CATEGORIES, SAVE_ROUTES, SAVED, SENT_TO_AI, UNSURE, clean_id
 from services.cdszone_services import CDSZone2Service
-from services.crm_service import PAGE_SIZE, PENDING_TITLE, PROCESSED, UNKNOWN, UNMAPPED, ShadowCRM, SSICRMService, read_document_row
+from services.crm_service import PAGE_SIZE, PENDING_TITLE, PROCESSED, REMOVED, UNKNOWN, UNMAPPED, FileTooBig, ShadowCRM, SSICRMService, read_document_row
 from services.doc_org_store import MAX_ATTEMPTS, DocOrgStore, now_utc
 from services.junk_file_service import check_file, get_file_info, get_file_type, is_read_type
 
 URL_TEXT = re.compile(r"https?://\S+")
+RUN_LOCK = "run_lock"
+# The lease outlives RUN_MINUTES by this much: a worker finishes the file it is on after the deadline
+# (the cdszone2 call alone may take 3 minutes).
+LOCK_EXTRA_MINUTES = 5
+# Pass 1 never reads more pages than this in one run, whatever SYNC_MAX_PAGES says.
+SYNC_HARD_MAX_PAGES = 50
 
 
 def short_error(error: Exception) -> str:
@@ -174,6 +181,20 @@ class DocOrgFlow:
         self.per_doc_sleep_secs = per_doc_sleep_secs if per_doc_sleep_secs is not None else float(os.getenv("PER_DOC_SLEEP_SECS", "0.8"))
 
     def run_once(self) -> Dict[str, Any]:
+        """One run, under the run lock: a second run that starts while this one works does nothing."""
+        owner = uuid.uuid4().hex
+        if not self.store.take_lock(RUN_LOCK, self.run_minutes + LOCK_EXTRA_MINUTES, owner):
+            print(json.dumps({"event": "run_skipped", "reason": "another_run_holds_the_lock"}))
+            return {"mode": None, "locked": True, "counts": {}, "errors": 0, "sync": {}}
+        try:
+            return self.run_locked()
+        finally:
+            try:
+                self.store.release_lock(RUN_LOCK, owner)
+            except Exception as e:
+                print(json.dumps({"event": "release_lock_failed", "error": short_error(e)}))
+
+    def run_locked(self) -> Dict[str, Any]:
         settings = self.store.get_settings()
         mode = str(settings.get("mode") or "shadow").strip().lower()
         deadline = now_utc() + timedelta(minutes=self.run_minutes)
@@ -189,12 +210,14 @@ class DocOrgFlow:
         the sender's profile in SQL from it. In live mode, files only a shadow run finished are taken again."""
 
         def save_and_log(rows: List[dict]) -> int:
-            added = self.store.save_files(rows)
-            reopened = self.store.reopen_shadow_files([r.get("file_id") for r in rows]) if is_live else 0
+            """Returns how many rows of this page still need work."""
+            ids = [r.get("file_id") for r in rows]
+            self.store.save_files(rows)
+            reopened = self.store.reopen_shadow_files(ids) if is_live else 0
             if reopened:
                 counts.add("reopened_shadow", reopened)
             self.log_skipped_files(rows, counts)
-            return added
+            return self.store.count_open_files(ids)
 
         return {"files": self.sync_pages("files", self.crm.search_unmapped_documents, read_document_row, save_and_log, deadline, counts)}
 
@@ -203,15 +226,19 @@ class DocOrgFlow:
         for f in self.store.find_done_files([r.get("file_id") for r in rows]):
             reason = "junk" if f.get("stage") == JUNK_REMOVED else "already_done"
             counts.add(f"skipped_{reason}")
-            print(json.dumps({"event": "file_skipped", "reason": reason, "file_id": f["_id"], "mail_id": f.get("mail_id"), "stage": f.get("stage"), "name": (f.get("file") or {}).get("name")}))
+            print(json.dumps({"event": "file_skipped", "reason": reason, "file_id": f["_id"], "mail_id": f.get("mail_id"), "stage": f.get("stage")}))
 
     def sync_pages(self, name: str, search, read_row, save, deadline: datetime, counts: RunCounts) -> Dict[str, int]:
-        """Every run reads from the first page: a row leaves the unmapped list once its status changes."""
-        start, pages = 0, 0
+        """Every run reads from the first page: a row leaves the unmapped list once its status changes.
+        A page whose rows are all finished here does not count toward SYNC_MAX_PAGES: in shadow mode nothing
+        is written to the CRM, so finished rows stay at the front of the list and would hide every new file.
+        Stops after SYNC_MAX_PAGES pages with work, SYNC_HARD_MAX_PAGES pages in all, the last page or the deadline."""
+        start, pages, work_pages = 0, 0, 0
         try:
-            while pages < self.sync_max_pages and now_utc() < deadline:
+            while work_pages < self.sync_max_pages and pages < SYNC_HARD_MAX_PAGES and now_utc() < deadline:
                 rows = search(start=start, length=PAGE_SIZE)
-                save([read_row(r) for r in rows])
+                if save([read_row(r) for r in rows]):
+                    work_pages += 1
                 counts.add(name, len(rows))
                 pages += 1
                 if len(rows) < PAGE_SIZE:
@@ -283,7 +310,10 @@ class DocOrgFlow:
             preview_url = crm.preview_document(file_id)
             if not preview_url:
                 raise StepError("no preview url")
-            file_buf, file_name, mime_type = crm.download_file(preview_url)
+            try:
+                file_buf, file_name, mime_type = crm.download_file(preview_url)
+            except FileTooBig as e:
+                raise BadFile(str(e), BAD_FILE_NOTES[413])
 
             info = get_file_info(file_buf, file_name, mime_type)
             hash_rule = None
@@ -359,19 +389,34 @@ class DocOrgFlow:
         return True
 
     def handle_junk(self, file_id: str, check: dict, settings: dict, crm: SSICRMService, row: dict) -> bool:
-        """Deleted only when junk_delete_on; otherwise the row goes to Unknown with the junk reasons, so it
+        """Junk is never deleted. junk_retain_on: the row goes to Retention (status 6), where staff can
+        bring it back. Off, or when the retain fails: the row goes to Unknown with the junk reasons, so it
         leaves status 0 and does not fill the oldest-first sync pages. In shadow mode ShadowCRM sends
         nothing and crm_shadow shows what live would do."""
-        if settings.get("junk_delete_on"):
-            if not crm.delete_document(file_id):
-                raise StepError("delete_document failed")
-            self.save_after_crm(self.store.finish_file, file_id, JUNK_REMOVED, {"action": "deleted", "ok": True, "error": None}, shadow=crm.shadow)
+        reasons = ", ".join(check.get("reasons") or [])
+        if settings.get("junk_retain_on") and self.retain_junk(file_id, reasons, crm, row):
+            self.save_after_crm(self.store.finish_file, file_id, JUNK_REMOVED, {"action": "retained", "ok": True, "error": None, "status": REMOVED}, shadow=crm.shadow)
             return True
-        note = f"Doc Organizer: junk ({', '.join(check.get('reasons') or [])}), not deleted."
-        if not self.set_unknown(file_id, crm, row, note):
+        if not self.set_unknown(file_id, crm, row, f"Doc Organizer: junk ({reasons}), not retained."):
             raise StepError("set_unknown failed")
         self.save_after_crm(self.store.finish_file, file_id, JUNK_REMOVED, {"action": "unknown", "ok": True, "error": None, "status": UNKNOWN}, shadow=crm.shadow)
         return True
+
+    def retain_junk(self, file_id: str, reasons: str, crm: SSICRMService, row: dict) -> bool:
+        """The CRM refuses to retain a Pending row, so the row first goes back to the queue (status 0), with
+        the junk reason in the description when it has none, and is then retained. False when either
+        step fails: the caller moves the row to Unknown instead."""
+        note = f"Doc Organizer: junk ({reasons})." if not (row.get("description") or "").strip() else None
+        try:
+            if crm.set_status(file_id, UNMAPPED, row, description=note) is None:
+                print(json.dumps({"event": "retain_failed", "file_id": file_id, "step": "back_to_queue"}))
+                return False
+            if crm.retain_document(file_id):
+                return True
+            print(json.dumps({"event": "retain_failed", "file_id": file_id, "step": "retain"}))
+        except Exception as e:
+            print(json.dumps({"event": "retain_failed", "file_id": file_id, "error": short_error(e)}))
+        return False
 
     def handle_unsure(self, file_id: str, check: dict, crm: SSICRMService, row: dict) -> bool:
         """A file that looks like junk but has no active junk hash rule: the AI is not paid for it.

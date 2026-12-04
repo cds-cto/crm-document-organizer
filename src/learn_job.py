@@ -1,12 +1,14 @@
 """Learn job and golden check, started from src/main.py with JOB=learn or JOB=golden_check.
 
 The scheduler starts JOB=learn every day at 12 AM PST; the code does not check the time.
-Each run returns 0 on success, 1 on failure. Only one learn run may run at a time: the scheduler
-keeps it to one task (--tasks=1 --parallelism=1); the code takes no lock.
+Each run returns 0 on success, 1 on failure. Only one learn run works at a time: it takes a lease in
+Mongo (system `learn_lock`, LEARN_LOCK_MINUTES); a second run that starts meanwhile exits 0.
+A dry run writes nothing, so it takes no lock.
 """
 
 import json
 import os
+import uuid
 from typing import Optional
 
 from services.crm_organizer_scheduler import short_error
@@ -26,7 +28,14 @@ def print_done(job: str, service: DocOrgLearnService, dry_run: bool, error: Opti
     )
 
 
+LEARN_LOCK = "learn_lock"
+
+
 def run_learn(store: DocOrgStore, crm, cds, dry_run: bool = False) -> int:
+    owner = uuid.uuid4().hex
+    if not dry_run and not store.take_lock(LEARN_LOCK, float(os.getenv("LEARN_LOCK_MINUTES", "120")), owner):
+        print(json.dumps({"event": "learn_skipped", "reason": "another_run_holds_the_lock"}))
+        return 0
     settings = store.read_settings() if dry_run else store.get_settings()
     service = new_learn_service(store, crm, cds, dry_run)
     error = None
@@ -34,6 +43,9 @@ def run_learn(store: DocOrgStore, crm, cds, dry_run: bool = False) -> int:
         service.run_learn(settings)
     except Exception as e:
         error = short_error(e)
+    finally:
+        if not dry_run:
+            store.release_lock(LEARN_LOCK, owner)
     print_done("learn", service, dry_run, error, {})
     return 0 if error is None else 1
 

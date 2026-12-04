@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from datetime import timedelta
 
 import pytest
 from PIL import Image
@@ -10,6 +11,7 @@ from services.cdszone_services import CDSZone2Service
 from services.crm_organizer_scheduler import DocOrgFlow
 from doc_org_fields import NO_LIABILITY_CATEGORIES
 from services.crm_service import PAGE_SIZE, ShadowCRM
+from services.doc_org_store import MAX_ATTEMPTS, now_utc
 
 class FakeSession:
     def close(self):
@@ -36,6 +38,7 @@ class FakeCrm:
         self.status_descriptions = {}
         self.saves = []
         self.transfer_ok = True
+        self.retain_ok = True
         self.r = FakeSession()
 
     def make_worker_copy(self):
@@ -83,9 +86,9 @@ class FakeCrm:
         name, mime, data = self.files[doc_id]
         return io.BytesIO(data), name, mime
 
-    def delete_document(self, doc_id):
-        self.calls.append(("delete", doc_id))
-        return True
+    def retain_document(self, doc_id):
+        self.calls.append(("retain", doc_id))
+        return self.retain_ok
 
     def save_changes(self, document_id, **kwargs):
         self.calls.append(("save", document_id))
@@ -129,9 +132,9 @@ class FakeCds:
                              "route": self.route.upper(), "decision_by": "ai", "no_match_reason": self.no_match_reason}
 
 
-def make_flow(store, files, route="auto", mode="live", junk_delete_on=False, workers=2):
+def make_flow(store, files, route="auto", mode="live", junk_retain_on=False, workers=2):
     store.get_settings()
-    store.system.update_one({"_id": "settings"}, {"$set": {"mode": mode, "junk_delete_on": junk_delete_on,
+    store.system.update_one({"_id": "settings"}, {"$set": {"mode": mode, "junk_retain_on": junk_retain_on,
                                                            "workers": workers}})
     crm, cds = FakeCrm(files), FakeCds(route)
     flow = DocOrgFlow(crm, cds, store, run_minutes=1, sync_max_pages=5, fresh_minutes=60, per_doc_sleep_secs=0)
@@ -153,20 +156,20 @@ def files():
 
 def test_shadow_run_writes_nothing_to_crm_and_keeps_the_plan_in_mongo(store, files, capsys):
     mark_hash_junk(store, files["pixel"][2])
-    flow, crm, cds = make_flow(store, files, mode="shadow", junk_delete_on=True)
+    flow, crm, cds = make_flow(store, files, mode="shadow", junk_retain_on=True)
     summary = flow.run_once()
 
     assert crm.calls == [] and crm.saved == {}                # not one CRM write
     assert cds.file_calls == ["offer"]                       # the AI still runs; junk never reaches it
     pixel = store.files.find_one({"_id": "pixel"})
     assert pixel["stage"] == "junk_removed" and "crm_write" not in pixel
-    assert pixel["crm_shadow"]["action"] == "deleted"        # what live mode would have done
+    assert pixel["crm_shadow"]["action"] == "retained"        # what live mode would have done
     offer = store.files.find_one({"_id": "offer"})
     assert offer["stage"] == "saved" and "crm_write" not in offer
     assert offer["crm_shadow"]["action"] == "saved" and offer["crm_shadow"]["status"] == 2
     assert offer["crm_shadow"]["saved"] == {"profile_id": "p1", "liability_id": "l1", "category_uuid": "c1"}
     skipped = [json.loads(x) for x in capsys.readouterr().out.splitlines() if "crm_write_skipped" in x]
-    assert {(x["action"], x["file_id"]) for x in skipped} == {("set_pending", "pixel"), ("delete_document", "pixel"),
+    assert {(x["action"], x["file_id"]) for x in skipped} == {("set_pending", "pixel"), ("set_status", "pixel"), ("retain_document", "pixel"),
                                                              ("set_pending", "offer"), ("save_changes", "offer")}
     assert summary["mode"] == "shadow"
 
@@ -211,14 +214,14 @@ def test_live_run_takes_files_a_shadow_run_finished_again(store, files):
     assert cds.file_calls == ["offer", "offer"]
 
 
-def test_live_run_moves_junk_to_unknown_when_delete_is_off_and_saves_needed(store, files):
+def test_live_run_moves_junk_to_unknown_when_retain_is_off_and_saves_needed(store, files):
     mark_hash_junk(store, files["pixel"][2])
     flow, crm, cds = make_flow(store, files)
     summary = flow.run_once()
 
-    assert not any(call[0] == "delete" for call in crm.calls)
+    assert not any(call[0] == "retain" for call in crm.calls)
     assert crm.did(("status", 3), "pixel") and not crm.did("clear_pending", "pixel")   # leaves status 0
-    assert crm.status_descriptions["pixel"] == "Doc Organizer: junk (hash_rule_human), not deleted."
+    assert crm.status_descriptions["pixel"] == "Doc Organizer: junk (hash_rule_human), not retained."
     assert ("set_pending", "pixel", "image001.gif") in crm.titles
     assert (("status", 3), "pixel", "image001.gif") in crm.titles   # original title comes back
     assert crm.did("save", "offer") and not crm.did("clear_pending", "offer")
@@ -255,12 +258,147 @@ def test_next_run_logs_why_finished_files_are_skipped(store, files, capsys):
     assert cds.file_calls == ["offer"]                       # nothing worked again
 
 
-def test_live_run_deletes_junk_only_when_switch_is_on(store, files):
+def test_live_run_retains_junk_only_when_switch_is_on(store, files):
     mark_hash_junk(store, files["pixel"][2])
-    flow, crm, _ = make_flow(store, files, mode="live", junk_delete_on=True)
+    flow, crm, _ = make_flow(store, files, mode="live", junk_retain_on=True)
     flow.run_once()
-    assert crm.did("delete", "pixel") and not crm.did("clear_pending", "pixel")
-    assert store.files.find_one({"_id": "pixel"})["crm_write"]["action"] == "deleted"
+    order = [call[0] for call in crm.calls if call[1] == "pixel"]
+    assert order == ["set_pending", ("status", 0), "retain"]   # the CRM refuses to retain a Pending row
+    assert crm.status_descriptions["pixel"] == "Doc Organizer: junk (hash_rule_human)."
+    pixel = store.files.find_one({"_id": "pixel"})
+    assert pixel["stage"] == "junk_removed"
+    assert (pixel["crm_write"]["action"], pixel["crm_write"]["status"]) == ("retained", 6)
+
+
+def test_retain_keeps_a_human_description(store, files):
+    mark_hash_junk(store, files["pixel"][2])
+    flow, crm, _ = make_flow(store, {"pixel": files["pixel"]}, junk_retain_on=True)
+    crm.descriptions["pixel"] = "from the client"
+    flow.run_once()
+    assert crm.did("retain", "pixel") and crm.status_descriptions["pixel"] is None
+
+
+def test_failed_retain_moves_junk_to_unknown(store, files):
+    mark_hash_junk(store, files["pixel"][2])
+    flow, crm, _ = make_flow(store, {"pixel": files["pixel"]}, junk_retain_on=True)
+    crm.retain_ok = False
+    flow.run_once()
+    assert crm.did("retain", "pixel") and crm.did(("status", 3), "pixel")
+    assert crm.status_descriptions["pixel"] == "Doc Organizer: junk (hash_rule_human), not retained."
+    pixel = store.files.find_one({"_id": "pixel"})
+    assert (pixel["stage"], pixel["crm_write"]["action"]) == ("junk_removed", "unknown")
+
+
+def test_no_code_path_can_delete_a_crm_document():
+    from services import crm_service
+    assert not hasattr(crm_service.SSICRMService, "delete_document")
+    assert not hasattr(crm_service.ShadowCRM, "delete_document")
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+    for folder, _, names in os.walk(src):
+        for name in names:
+            if name.endswith(".py"):
+                text = open(os.path.join(folder, name)).read()
+                assert ".delete(" not in text and "delete_document" not in text, name
+
+
+def test_sync_pages_past_finished_rows_to_reach_a_new_file(store):
+    """Shadow mode writes nothing, so finished rows stay at the front of the oldest-first list."""
+    files = {f"d{i:03d}": ("a.pdf", "application/pdf", pdf_bytes()) for i in range(6 * PAGE_SIZE)}
+    files["new"] = ("offer.pdf", "application/pdf", pdf_bytes())
+    flow, crm, cds = make_flow(store, files, mode="shadow")
+    store.files.insert_many([{"_id": d, "stage": "saved", "attempts": 1, "crm_shadow": {"action": "saved"}}
+                             for d in files if d != "new"])
+    summary = flow.run_once()
+    assert summary["sync"]["files"] == {"pages": 7}
+    assert cds.file_calls == ["new"]
+    assert store.files.find_one({"_id": "new"})["stage"] == "saved"
+
+
+def test_sync_stops_at_the_hard_page_cap(store, monkeypatch):
+    from services import crm_organizer_scheduler
+    monkeypatch.setattr(crm_organizer_scheduler, "SYNC_HARD_MAX_PAGES", 2)
+    files = {f"d{i:03d}": ("a.pdf", "application/pdf", b"%PDF") for i in range(3 * PAGE_SIZE)}
+    flow, crm, cds = make_flow(store, files, mode="shadow")
+    store.files.insert_many([{"_id": d, "stage": "saved", "attempts": 1} for d in files])
+    assert flow.run_once()["sync"]["files"] == {"pages": 2}
+
+
+def test_second_run_does_nothing_while_the_lock_is_held(store, files, capsys):
+    flow, crm, cds = make_flow(store, files)
+    assert store.take_lock("run_lock", 10, "other-run")
+    summary = flow.run_once()
+    assert summary["locked"] is True and crm.calls == [] and cds.file_calls == []
+    assert "run_skipped" in capsys.readouterr().out
+    assert store.system.find_one({"_id": "run_lock"})["owner"] == "other-run"   # not released by the loser
+
+
+def test_run_takes_a_free_or_expired_lock_and_releases_it(store, files):
+    flow, crm, cds = make_flow(store, files)
+    flow.run_once()
+    assert cds.file_calls and store.system.find_one({"_id": "run_lock"}) is None
+    store.system.insert_one({"_id": "run_lock", "owner": "dead-run", "until": now_utc() - timedelta(minutes=1)})
+    assert "locked" not in flow.run_once()
+    assert store.system.find_one({"_id": "run_lock"}) is None
+
+
+def test_lock_is_released_when_the_run_fails(store, files):
+    flow, crm, cds = make_flow(store, files)
+    flow.sync_all = lambda *args: (_ for _ in ()).throw(RuntimeError("boom"))
+    with pytest.raises(RuntimeError):
+        flow.run_once()
+    assert store.system.find_one({"_id": "run_lock"}) is None
+
+
+def test_file_over_the_download_limit_goes_to_unknown_and_is_not_retried(store, files):
+    from services.crm_service import FileTooBig
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]})
+    crm.download_file = lambda url: (_ for _ in ()).throw(FileTooBig("file is over 26214400 bytes"))
+    flow.run_once()
+    assert cds.file_calls == [] and crm.did(("status", 3), "offer")
+    assert crm.status_descriptions["offer"] == "Doc Organizer: this file is too big for the AI to read."
+    assert store.files.find_one({"_id": "offer"})["attempts"] == MAX_ATTEMPTS
+
+
+def test_download_stops_at_the_size_limit():
+    from services import crm_service
+
+    class Resp:
+        headers = {"Content-Type": "application/pdf"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, chunk_size):
+            yield from (b"x" * 6 for _ in range(100))
+
+    crm = crm_service.SSICRMService()
+    crm.r = type("S", (), {"get": lambda self, url, stream, timeout: Resp()})()
+    with pytest.raises(crm_service.FileTooBig):
+        crm.download_file("https://files.example/a.pdf", max_bytes=10)
+    Resp.headers = {"Content-Type": "application/pdf", "Content-Length": "11"}
+    Resp.iter_content = lambda self, chunk_size: pytest.fail("read after the size header said too big")
+    with pytest.raises(crm_service.FileTooBig):
+        crm.download_file("https://files.example/a.pdf", max_bytes=10)
+
+
+def test_retain_posts_to_the_retain_endpoint():
+    from services import crm_service
+    calls = []
+
+    class Resp:
+        status_code, text = 200, ""
+
+    crm = crm_service.SSICRMService()
+    crm.token = "t"
+    crm.r = type("S", (), {"post": lambda self, url, headers, timeout: calls.append(url) or Resp()})()
+    assert crm.retain_document("abc") is True
+    assert calls == [f"{crm_service.SSICRM_MAIN_URL}/UnMappedDocument/retain/abc"]
 
 
 def test_review_route_saves_ai_fields_and_goes_to_unknown_with_why(store, files):
@@ -872,12 +1010,12 @@ def test_mongo_error_after_crm_write_never_puts_the_row_back(store, files, monke
     assert "mongo_save_after_crm_failed" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("junk_delete_on", [False, True])
-def test_mongo_error_after_junk_write_never_puts_the_row_back(store, files, monkeypatch, junk_delete_on):
+@pytest.mark.parametrize("junk_retain_on", [False, True])
+def test_mongo_error_after_junk_write_never_puts_the_row_back(store, files, monkeypatch, junk_retain_on):
     mark_hash_junk(store, files["pixel"][2])
-    flow, crm, _ = make_flow(store, {"pixel": files["pixel"]}, junk_delete_on=junk_delete_on)
+    flow, crm, _ = make_flow(store, {"pixel": files["pixel"]}, junk_retain_on=junk_retain_on)
     monkeypatch.setattr(store, "finish_file", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("mongo down")))
     monkeypatch.setattr(store, "save_crm_write", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("mongo down")))
     flow.run_once()
-    assert crm.did("delete" if junk_delete_on else ("status", 3), "pixel")
+    assert crm.did("retain" if junk_retain_on else ("status", 3), "pixel")
     assert not crm.did("clear_pending", "pixel")

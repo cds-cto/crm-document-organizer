@@ -28,7 +28,9 @@ SQL (`UnMappedEmails.SentFrom` -> active `Profiles` by email contact).
 ```
 crm-document-organizer (every 3 hours, RUN_MINUTES time box)        cdszone2 /api/organizer/v2
 Document flow (RUN_MINUTES time box)
-Pass 1  page UnMappedDocument/search, status 0 oldest first (100/page, SYNC_MAX_PAGES pages)
+        the run first takes the run lock (system `run_lock`); a run that finds it held does nothing
+Pass 1  page UnMappedDocument/search, status 0 oldest first (100/page, SYNC_MAX_PAGES pages with work;
+        pages whose rows are all finished here are passed over, at most 50 pages per run)
         bulk upsert crm-doc-organizer-files (idempotent)
 Pass 2  read the to-do files once, split them between N workers in code (settings.workers),
         each worker with its own HTTP sessions; no lock in Mongo:
@@ -37,8 +39,11 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
         category / description, because the CRM PUT overwrites every field)
         preview -> download -> sha256 + size / image size / pdf pages
         junk check (small image or a person's hash rule, then score; no AI)
-          junk          -> junk_delete_on: DELETE in SSICRM (live only) | off: status 3 (Unknown), the junk
-                           reasons in the description when it is empty ("Doc Organizer: junk (...), not deleted."),
+          junk          -> never deleted. junk_retain_on: back to status 0 (the CRM refuses to retain a
+                           Pending row; "Doc Organizer: junk (...)." goes to an empty description), then
+                           POST /UnMappedDocument/retain/{id} -> status 6 (Retention), which staff can undo
+                           off, or the retain fails: status 3 (Unknown), the junk reasons in the description
+                           when it is empty ("Doc Organizer: junk (...), not retained."),
                            so junk never stays at status 0 and fills the oldest-first sync pages
           unsure        -> no AI call: status 3 (Unknown), stage needs_review, the junk reasons in the
                            description when it is empty ("Doc Organizer: looks like junk (...)")
@@ -57,9 +62,10 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
                            an empty title or the old placeholder "Pending File" becomes the file name
         on any failure: stage=failed, last_error, clear pending (retried later, max 5 tries);
                         the 5th failed try sets status 3 (Unknown) instead
-        once the CRM row is written (saved, Unknown, transferred, deleted), a Mongo error after it is
+        once the CRM row is written (saved, Unknown, transferred, retained), a Mongo error after it is
                         only logged (mongo_save_after_crm_failed): the row is never set back to status 0
-        bad file (type not in read_types, cdszone2 422 password PDF / type not supported, 413 too big):
+        bad file (type not in read_types, download over 25 MB (stopped at the limit), cdszone2 422 password
+                        PDF / type not supported, 413 too big):
                         stage=failed, attempts=5 at once, status 3 (Unknown) -> never retried,
                         out of the status 0 queue for a human (counted as bad_file); when the row
                         has no description, a short reason is written there (password PDF, too big,
@@ -68,7 +74,8 @@ Pass 2  read the to-do files once, split them between N workers in code (setting
 
 learn job (every day at 12 AM PST, JOB=learn python src/main.py)
         CRM status 4 (Transferred), transferred (transferredAt) in the 3 days before the run, oldest 5000 -> truth | label_memory | make_rules
-        CRM status 6 (Retention), created or retained in the last 3 days, oldest 5000, type not in read_types -> hash rules -> active junk | update_hash_kinds
+        CRM status 6 (Retention), created or retained in the last 3 days, oldest 5000, type not in read_types,
+        not retained by the organizer itself (crm_write.action = retained) -> hash rules -> active junk | update_hash_kinds
         hash rules seen >= seen_min times, never kept for a client -> junk candidates for a person | update_hash_kinds
         JOB=golden_check (weekly): POST /golden/guess per golden file, compared with truth.category_uuid
         (else memory.label.category_uuid) -> accuracy in the job log
@@ -92,6 +99,8 @@ gets status 2. Every row a person must touch is status 3 and its description say
 | `review` | 3 Unknown | `[REVIEW] match by <match_by>, confidence <n>.` | staff confirm and transfer by hand |
 | AI picked another profile / liability than the one a person set | 3 Unknown | `[REVIEW] AI suggests another client.` / `... another liability.` | staff; the row keeps the person's values |
 | no profile | 3 Unknown | `Doc Organizer: <no_match_reason>.` (no client name, addressed to the company, name not in CRM, name shared by several clients, AI could not read the file) | staff |
+| junk, `junk_retain_on` | 6 Retention | `Doc Organizer: junk (...).` (only when the row has no description) | nobody; staff can bring it back |
+| junk, retain off or failed | 3 Unknown | `Doc Organizer: junk (...), not retained.` (only when the row has no description) | staff |
 | `unsure` junk check | 3 Unknown | `Doc Organizer: looks like junk (...)` (only when the row has no description) | staff keep or retain it |
 | bad file / 5th failed try | 3 Unknown | the bad-file reason / `Doc Organizer: could not finish this file after 5 tries.` (only when the row has no description) | staff |
 
@@ -151,7 +160,17 @@ They stay empty until the email project writes them.
 The organizer also stores `crm: {status, synced_at}` on each file. A run only takes a file seen
 in the CRM queue within `FRESH_MINUTES`, so a file a human already handled is never set back to pending.
 Each file is tried at most once per run and at most 5 times in total (`attempts`); a failed file is tried
-again on the next run. There is no lock in Mongo, so two organizer runs must never overlap.
+again on the next run.
+
+**Run lock.** Each organizer run takes a lease in `crm-doc-organizer-system` (`_id = "run_lock"`, held for
+`RUN_MINUTES` + 5 minutes) and removes it when it ends. A run that starts while the lease is held logs
+`run_skipped` and exits 0 without touching the CRM. A lease left by a run that died is taken over once
+its `until` time has passed. The learn job does the same with `learn_lock` (`LEARN_LOCK_MINUTES`,
+default 120; a `DRY_RUN=1` learn run takes no lock).
+
+**Sync in shadow mode.** Shadow mode writes nothing to the CRM, so finished rows stay at status 0 at the
+front of the oldest-first list. Pass 1 therefore keeps paging past pages whose rows are all finished in
+Mongo (or out of tries) until it has read `SYNC_MAX_PAGES` pages that hold work, at most 50 pages per run.
 
 ### Settings (`crm-doc-organizer-system`, `_id = "settings"`)
 
@@ -159,8 +178,8 @@ Read at the start of every run; created with these defaults when missing:
 
 | Key | Default | Meaning |
 | --- | ------- | ------- |
-| `mode` | `shadow` | `shadow`: dry run. The CRM is only read (search, read row, preview, download); nothing is written (no pending, save, status, transfer or delete), but the AI is still called. What live mode would have written goes to `crm_shadow` on the file, and each skipped write is logged as `crm_write_skipped`. `live`: writes the CRM rows as in "CRM status after a run". A file a shadow run finished whose row is still in the CRM queue is taken again by the first live run that sees it (counted as `reopened_shadow`; the AI is asked again) |
-| `junk_delete_on` | `false` | Delete junk documents in SSICRM (live mode; in shadow mode `crm_shadow` only shows the delete). Off: junk goes to status 3 (Unknown) with the junk reasons |
+| `mode` | `shadow` | `shadow`: dry run. The CRM is only read (search, read row, preview, download); nothing is written (no pending, save, status, transfer or retain), but the AI is still called. What live mode would have written goes to `crm_shadow` on the file, and each skipped write is logged as `crm_write_skipped`. `live`: writes the CRM rows as in "CRM status after a run". A file a shadow run finished whose row is still in the CRM queue is taken again by the first live run that sees it (counted as `reopened_shadow`; the AI is asked again) |
+| `junk_retain_on` | `false` | Move junk documents to Retention (status 6) in SSICRM, where staff can bring them back (live mode; in shadow mode `crm_shadow` only shows the retain). Off, or when the retain fails: junk goes to status 3 (Unknown) with the junk reasons. The organizer never deletes a document. Replaces `junk_delete_on`; cdszone2 `PUT /settings` does not accept the new key yet: set it in Mongo |
 | `transfer_profile_only_on` | `false` | Let the organizer transfer a sure profile-only answer whose category has no liability (`NO_LIABILITY_CATEGORIES`: Bank Statements, POA, NPOA, WPOA, Form 1099, Other). cdszone2 `PUT /settings` does not accept this key yet: set it in Mongo |
 | `workers` | `4` | Parallel workers in Pass 2 |
 | `read_types` | `pdf, png, jpg, jpeg, gif, webp` | File name extensions the AI can read, read by the organizer and cdszone2. Other files skip the AI and go to status 3 (Unknown) |
@@ -215,9 +234,9 @@ line with the job name first.
 - The code does not check the clock: the scheduler decides when a job runs. Schedule
   `JOB=learn` with cron `0 0 * * *` in time zone `America/Los_Angeles` (12 AM Pacific; it follows
   daylight saving time). In UTC that is `0 8 * * *` in winter and `0 7 * * *` in summer.
-- The code takes no lock, so two learn runs must never overlap: keep the learn Cloud Run Job at
-  `--tasks=1 --parallelism=1` and do not start it by hand around 12 AM PST. Any failure exits 1,
-  so alert on the scheduler's job-failure signal.
+- A learn run takes the `learn_lock` lease (see "Run lock"), so a second run that starts meanwhile exits 0
+  without doing anything. Still keep the learn Cloud Run Job at `--tasks=1 --parallelism=1`. Any failure
+  exits 1, so alert on the scheduler's job-failure signal.
 - Each run prints one JSON line (`learn_done` / `golden_check_done`) with counts and the error count; nothing is stored in Mongo.
 
 ### Logs
@@ -232,7 +251,7 @@ crm-document-organizer/
 ├── src/
 │   ├── main.py                              # Only entry point; env JOB = organizer | learn | golden_check
 │   ├── learn_job.py                         # Learn job and golden check (called from main.py)
-│   ├── constant.py                          # GCP secret names + fixed URLs
+│   ├── constant.py                          # GCP secret names + URLs (env, production default)
 │   ├── doc_org_fields.py                    # Shared doc_org_* names (copy of cdszone2's module)
 │   ├── start_up.py                          # Loads secrets from GCP Secret Manager
 │   └── services/
@@ -265,10 +284,11 @@ Credentials are read from **GCP Secret Manager** at startup (`src/start_up.py`).
 
 Only the first `:` splits the value, so the password may contain `:`.
 
-Fixed, non-secret values live in `src/constant.py` → `APP_SETTING`. They are hard-coded to
-production; no environment variable overrides them or the secret names:
+Non-secret values live in `src/constant.py` → `APP_SETTING`. The two URLs default to production and
+can be set with the env variables of the same name; the run prints them in `run_targets`. No environment
+variable overrides the Mongo database, the prefix or the secret names:
 
-| Setting    | Value                                            |
+| Setting    | Default                                          |
 | ---------- | ------------------------------------------------ |
 | `SSICRM_URL` | `https://ssiapi.com/api`                       |
 | `CDS_V2_URL` | `https://api.cdszone2.com/api/organizer/v2`      |
@@ -283,7 +303,10 @@ production; no environment variable overrides them or the secret names:
 | `GOOGLE_APPLICATION_CREDENTIALS` | Service account key path, local runs only                      |
 | `PER_DOC_SLEEP_SECS`             | Delay between documents (per worker in the organizer, per golden item in the learn job), default `0.8` seconds |
 | `RUN_MINUTES`                    | Time box for one run, default `10` |
-| `SYNC_MAX_PAGES`                 | Pass 1: pages of 100 unmapped documents (oldest first) per run, default `5` = at most 500 files; every run starts again from the first page |
+| `SYNC_MAX_PAGES`                 | Pass 1: pages of 100 unmapped documents (oldest first) with work per run, default `5` = at most 500 new files; every run starts again from the first page and passes over pages that are all finished (at most 50 pages) |
+| `LEARN_LOCK_MINUTES`             | How long a learn run holds `learn_lock`, default `120` |
+| `SSICRM_URL`                     | SSICRM API base URL, default production `https://ssiapi.com/api` |
+| `CDS_V2_URL`                     | cdszone2 organizer v2 base URL, default production `https://api.cdszone2.com/api/organizer/v2` |
 | `FRESH_MINUTES`                  | Take only files seen in the CRM queue this recently, default `60` |
 | `JOB`                            | `organizer` (default), `learn` or `golden_check` |
 | `DRY_RUN`                        | `1`: `learn` / `golden_check` read and count only (the organizer ignores it) |
@@ -324,9 +347,10 @@ secret names) so you can check where it reads and writes. The organizer prints o
 
 ## Running against staging
 
-The URLs, Mongo database and secret names are hard-coded to production in `src/constant.py`.
-To run against staging, edit `APP_SETTING` (and `GCP_SECRET` names if staging secrets differ) in
-your working copy only, and **never commit** that change. cdszone2 staging must use the same
+The URLs default to production: set `SSICRM_URL` and `CDS_V2_URL` to point a run at staging or a local
+cdszone2, and check the `run_targets` line the run prints first. The Mongo database and secret names are
+hard-coded in `src/constant.py`: to change those, edit `APP_SETTING` / `GCP_SECRET` in your working copy
+only, and **never commit** that change. cdszone2 staging must use the same
 Mongo database as the organizer (it reads `settings` and writes the `ai` / `memory` fields there).
 
 ```powershell
