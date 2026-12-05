@@ -1019,3 +1019,13 @@ def test_mongo_error_after_junk_write_never_puts_the_row_back(store, files, monk
     flow.run_once()
     assert crm.did("retain" if junk_retain_on else ("status", 3), "pixel")
     assert not crm.did("clear_pending", "pixel")
+
+
+def test_review_tag_names_the_missing_liability():
+    from services.crm_organizer_scheduler import pick_crm_status
+    result = {"route": "auto", "confidence": 0.9, "missing_liability": "Midland Credit, account ending 1234"}
+    status, tag, transfer = pick_crm_status(result, "p1", None, "debt-category", None, "name", False)
+    assert (status, transfer) == (3, False)
+    assert tag == "[REVIEW] liability missing: Midland Credit, account ending 1234."
+    status, tag, _ = pick_crm_status({"route": "auto"}, "p1", None, "debt-category", None, "name", False)
+    assert tag == "[REVIEW] no liability found."

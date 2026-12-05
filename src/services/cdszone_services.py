@@ -60,4 +60,6 @@ class CDSZone2Service:
         out["route"] = str(payload.get("route") or "").strip().lower() or None
         out["decision_by"] = str(payload.get("decision_by") or "").strip().lower() or None
         out["no_match_reason"] = str(payload.get("no_match_reason") or "").strip().lower() or None
+        # What staff must look for on the client when a debt document has no liability (plain text).
+        out["missing_liability"] = str(payload.get("missing_liability") or "").strip()[:120] or None
         return out

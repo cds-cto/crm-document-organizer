@@ -85,7 +85,8 @@ def pick_crm_status(result: dict, profile_id: Optional[str], liability_id: Optio
             return PROCESSED, sample_tag, False
         return UNKNOWN, "[REVIEW] liability not enrolled.", False
     if clean_id(category) not in NO_LIABILITY_CATEGORIES:
-        return UNKNOWN, "[REVIEW] no liability found.", False
+        missing = result.get("missing_liability")
+        return UNKNOWN, f"[REVIEW] liability missing: {missing}." if missing else "[REVIEW] no liability found.", False
     if can_transfer:
         return PROCESSED, sample_tag, True
     return UNKNOWN, "[REVIEW] profile only, transfer by hand.", False
