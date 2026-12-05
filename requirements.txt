@@ -23,6 +23,7 @@ packaging==25.0
 propcache==0.3.2
 pycparser==2.22
 pymongo==4.14.0
+Pillow==11.3.0
 pyodbc==5.2.0
 pypdf==5.9.0
 python-dateutil==2.9.0.post0
