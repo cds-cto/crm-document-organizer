@@ -4,6 +4,8 @@
 
 SCHEMA_VERSION = 2
 
+SETTINGS_ID = "document_job"
+
 # Collection names (full name = prefix + name, prefix lives in constant.APP_SETTING)
 EMAILS, FILES, RULES, SYSTEM = "emails", "files", "rules", "system"
 

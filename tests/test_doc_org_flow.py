@@ -134,7 +134,7 @@ class FakeCds:
 
 def make_flow(store, files, route="auto", mode="live", junk_retain_on=False, workers=2):
     store.get_settings()
-    store.system.update_one({"_id": "settings"}, {"$set": {"mode": mode, "junk_retain_on": junk_retain_on,
+    store.system.update_one({"_id": "document_job"}, {"$set": {"mode": mode, "junk_retain_on": junk_retain_on,
                                                            "workers": workers}})
     crm, cds = FakeCrm(files), FakeCds(route)
     flow = DocOrgFlow(crm, cds, store, run_minutes=1, sync_max_pages=5, fresh_minutes=60, per_doc_sleep_secs=0)
@@ -177,7 +177,7 @@ def test_shadow_run_writes_nothing_to_crm_and_keeps_the_plan_in_mongo(store, fil
 @pytest.mark.parametrize("route", ["review", "auto"])
 def test_shadow_run_never_writes_unknown_or_transfer(store, files, route):
     flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route=route, mode="shadow")
-    store.system.update_one({"_id": "settings"}, {"$set": {"transfer_profile_only_on": True}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"transfer_profile_only_on": True}})
     cds.liability, cds.category = None, sorted(NO_LIABILITY_CATEGORIES)[0]
     flow.run_once()
     assert crm.calls == []
@@ -203,7 +203,7 @@ def test_live_run_takes_files_a_shadow_run_finished_again(store, files):
     flow.run_once()
     assert crm.calls == []
 
-    store.system.update_one({"_id": "settings"}, {"$set": {"mode": "live"}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"mode": "live"}})
     summary = flow.run_once()
     assert summary["counts"]["reopened_shadow"] == 1
     assert crm.did("save", "offer") and cds.file_calls == ["offer", "offer"]
@@ -771,7 +771,7 @@ def test_file_type_not_in_read_types_skips_ai_and_goes_to_unknown(store, files):
 
 def test_read_types_come_from_settings(store, files):
     flow, crm, cds = make_flow(store, {"memo": ("memo.DOCX", "application/msword", b"PK")})
-    store.system.update_one({"_id": "settings"}, {"$set": {"read_types": ["pdf", ".docx"]}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"read_types": ["pdf", ".docx"]}})
     flow.run_once()
     assert cds.file_calls == ["memo"]
 
@@ -870,7 +870,7 @@ def test_auto_answer_has_no_tag(store, files):
 
 def profile_only_flow(store, files, transfer_on, category=BANK):
     flow, crm, cds = make_flow(store, {"offer": files["offer"]})
-    store.system.update_one({"_id": "settings"}, {"$set": {"transfer_profile_only_on": transfer_on}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"transfer_profile_only_on": transfer_on}})
     cds.liability, cds.crm_status, cds.category = None, 3, category
     return flow, crm, cds
 
@@ -952,7 +952,7 @@ def test_learned_junk_rule_drops_only_types_the_ai_cannot_read(store, files):
 
 def test_unsure_file_skips_the_ai_and_goes_to_unknown(store, files):
     flow, crm, cds = make_flow(store, {"logo": ("image001.png", "image/png", real_photo())})
-    store.system.update_one({"_id": "settings"}, {"$set": {"junk.score_min": 3}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"junk.score_min": 3}})
     summary = flow.run_once()
     assert cds.file_calls == []
     assert crm.did(("status", 3), "logo") and not crm.did("clear_pending", "logo")
@@ -967,7 +967,7 @@ def test_unsure_file_skips_the_ai_and_goes_to_unknown(store, files):
 
 def test_unsure_file_keeps_a_human_description(store, files):
     flow, crm, cds = make_flow(store, {"logo": ("image001.png", "image/png", real_photo())})
-    store.system.update_one({"_id": "settings"}, {"$set": {"junk.score_min": 3}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"junk.score_min": 3}})
     crm.descriptions = {"logo": "note by human"}
     flow.run_once()
     assert crm.did(("status", 3), "logo") and crm.status_descriptions["logo"] is None
@@ -995,7 +995,7 @@ def test_mongo_error_after_crm_write_never_puts_the_row_back(store, files, monke
     so the row is not set back to status 0 over the answer just written."""
     flow, crm, cds = make_flow(store, {"offer": files["offer"]}, route=route)
     if transfer:
-        store.system.update_one({"_id": "settings"}, {"$set": {"transfer_profile_only_on": True}})
+        store.system.update_one({"_id": "document_job"}, {"$set": {"transfer_profile_only_on": True}})
         cds.liability, cds.category = None, sorted(NO_LIABILITY_CATEGORIES)[0]
 
     def broken_finish(*args, **kwargs):

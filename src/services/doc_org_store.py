@@ -10,7 +10,7 @@ from constant import APP_SETTING
 from doc_org_fields import (
     ACTIVE_STAGES, BY_HUMAN, BY_LEARNER, CANDIDATE, CHECKED, DEFAULT_SETTINGS, DISABLED, FAILED,
     FILES, JUNK_REMOVED, MAX_EXAMPLE_IDS, NEEDS_REVIEW, NEW, RULES,
-    SAVED, SCHEMA_VERSION, SYSTEM, clean_id, make_rule_id,
+    SAVED, SCHEMA_VERSION, SETTINGS_ID, SYSTEM, clean_id, make_rule_id,
 )
 
 FILE_DONE_STAGES = {JUNK_REMOVED, SAVED, NEEDS_REVIEW}
@@ -62,18 +62,18 @@ class DocOrgStore:
     def get_settings(self) -> dict:
         """Create the settings doc with defaults when missing, then return it merged with defaults."""
         self.system.update_one(
-            {"_id": "settings"},
-            {"$setOnInsert": {**copy.deepcopy(DEFAULT_SETTINGS), "type": "settings", "updated_at": now_utc()}},
+            {"_id": SETTINGS_ID},
+            {"$setOnInsert": {**copy.deepcopy(DEFAULT_SETTINGS), "type": SETTINGS_ID, "updated_at": now_utc()}},
             upsert=True)
         return self.read_settings()
 
     def read_settings(self) -> dict:
         """Read-only: never writes, so it is safe with DRY_RUN=1."""
-        return merge_settings(self.system.find_one({"_id": "settings"}))
+        return merge_settings(self.system.find_one({"_id": SETTINGS_ID}))
 
     def bump_rule_version(self) -> int:
         doc = self.system.find_one_and_update(
-            {"_id": "settings"}, {"$inc": {"rule_version": 1}, "$set": {"updated_at": now_utc()}},
+            {"_id": SETTINGS_ID}, {"$inc": {"rule_version": 1}, "$set": {"updated_at": now_utc()}},
             return_document=ReturnDocument.AFTER)
         return int((doc or {}).get("rule_version") or 0)
 

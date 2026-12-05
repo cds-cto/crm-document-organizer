@@ -139,7 +139,7 @@ the learn job uses to propose junk candidates.
 | ----------------- | ---------------- | ---------------- |
 | `crm-doc-organizer-files`   | UnMappedDocument (`_id` = document id, lower-case) | sync fields, `file`, `check`, `crm_write` (live) / `crm_shadow` (shadow, never read by the learn job), `stage`, `attempts`; learn job: `truth`, `memory.label`, `memory.strength` |
 | `crm-doc-organizer-rules`   | learned key (`<key_type>:<key_value>:<target_type>`) | hash counters; learn job rules with `set_by = "learner"` |
-| `crm-doc-organizer-system`  | `settings` doc | thresholds and versions (see below) |
+| `crm-doc-organizer-system`  | `document_job` doc | thresholds and versions (see below) |
 
 Only three rule ids exist, the same in both repos:
 
@@ -172,7 +172,7 @@ default 120; a `DRY_RUN=1` learn run takes no lock).
 front of the oldest-first list. Pass 1 therefore keeps paging past pages whose rows are all finished in
 Mongo (or out of tries) until it has read `SYNC_MAX_PAGES` pages that hold work, at most 50 pages per run.
 
-### Settings (`crm-doc-organizer-system`, `_id = "settings"`)
+### Settings (`crm-doc-organizer-system`, `_id = "document_job"`)
 
 Read at the start of every run; created with these defaults when missing:
 
@@ -351,7 +351,7 @@ The URLs default to production: set `SSICRM_URL` and `CDS_V2_URL` to point a run
 cdszone2, and check the `run_targets` line the run prints first. The Mongo database and secret names are
 hard-coded in `src/constant.py`: to change those, edit `APP_SETTING` / `GCP_SECRET` in your working copy
 only, and **never commit** that change. cdszone2 staging must use the same
-Mongo database as the organizer (it reads `settings` and writes the `ai` / `memory` fields there).
+Mongo database as the organizer (it reads `document_job` and writes the `ai` / `memory` fields there).
 
 ```powershell
 $env:GCP_PROJECT = "<staging project>"            # or keep 320354900727

@@ -68,11 +68,11 @@ def test_count_hash_counts_and_keeps_candidate(store):
 def test_settings_created_once_and_merged_with_defaults(store):
     settings = store.get_settings()
     assert settings["mode"] == "shadow"
-    store.system.update_one({"_id": "settings"}, {"$set": {"workers": 8}, "$unset": {"junk": ""}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"workers": 8}, "$unset": {"junk": ""}})
     settings = store.get_settings()
     assert settings["workers"] == 8
     assert settings["junk"]["score_min"] == 6
-    assert store.system.count_documents({"type": "settings"}) == 1
+    assert store.system.count_documents({"type": "document_job"}) == 1
 
 
 def test_lock_is_held_until_released_or_expired(store):

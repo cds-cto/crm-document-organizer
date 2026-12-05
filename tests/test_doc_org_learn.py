@@ -260,7 +260,7 @@ def test_retained_file_of_a_read_type_or_document_never_makes_junk(store, capsys
 
 def test_retained_file_follows_read_types_in_settings(store):
     store.get_settings()
-    store.system.update_one({"_id": "settings"}, {"$set": {"read_types": ["pdf"]}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"read_types": ["pdf"]}})
     rule = add_removed(store, "r1", "photo.png", "image/png", "c" * 64)
     assert run(store, FakeCrm(removed=["r1"])) == 0
     assert store.rules.find_one({"_id": rule["_id"]})["status"] == "active"
@@ -474,7 +474,7 @@ def test_truth_strength_uses_who_transferred(store, action, transferred_by, crm_
 
 def test_machine_users_come_from_settings(store):
     store.get_settings()
-    store.system.update_one({"_id": "settings"}, {"$set": {"learn.machine_users": ["import bot"]}})
+    store.system.update_one({"_id": "document_job"}, {"$set": {"learn.machine_users": ["import bot"]}})
     add_file(store, "f1", ai_profile="p1", ai_category="c1", action="none")
     row = {**crm_row("p1"), "transferredByName": "Import Bot"}
     assert run(store, FakeCrm({"f1": row})) == 0
