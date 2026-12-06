@@ -30,6 +30,18 @@ BY_HUMAN_TRANSFER, BY_MACHINE, BY_UNKNOWN = "human", "machine", "unknown"
 FROM_TRANSFERRED = "crm_transferred"
 # CRM column that holds when a human moved the row to this status
 ACTION_DATE_COLUMN = {TRANSFERRED: "transferredAt", REMOVED: "retentionAt"}
+# cdszone2 learns in batches; one learn job calls it at most this many times.
+CDS_LEARN_MAX_CALLS = 10
+
+
+class AutoStopOn(RuntimeError):
+    """cdszone2 stopped automatic saving (staff corrected too many saves). The learn job fails on purpose
+    every night until a person calls POST /api/organizer/v2/learn/resume, so it is seen."""
+
+
+class CdsLearnFailed(RuntimeError):
+    """The cdszone2 learn run did not answer: nothing was learned there and the automatic stop was not
+    checked, so the job must not look healthy."""
 
 
 class ScanLimitHit(RuntimeError):
@@ -122,10 +134,42 @@ class DocOrgLearnService:
         self.label_memory()
         self.make_rules(settings)
         self.update_hash_kinds(settings, start_at, end_at)
+        self.learn_in_cdszone()
         hit = sorted(name for name in self.counts if name.endswith("_hit_limit"))
         if hit:
             raise ScanLimitHit(f"CRM search hit SCAN_LIMIT {SCAN_LIMIT}: {', '.join(hit)}")
+        if self.counts.get("cds_learn_failed"):
+            raise CdsLearnFailed("the cdszone2 learn run failed: nothing was learned there in this run")
+        if self.counts.get("cds_auto_stop"):
+            raise AutoStopOn("automatic saving is stopped: every file goes to review until someone resumes it")
         return self.counts
+
+    def learn_in_cdszone(self) -> None:
+        """After the truths are written: cdszone2 turns them into what classify uses (numbers seen on
+        confirmed files, creditor aliases, page layouts, trust per match type, the automatic stop).
+        A failure is recorded and the other steps still finish; run_learn then fails the job at the end.
+        The next run goes on where this one stopped."""
+        if self.dry_run or self.cds is None:
+            return
+        for _ in range(CDS_LEARN_MAX_CALLS):
+            try:
+                status, payload = self.cds.learn_run()
+            except Exception as e:
+                self.errors.append({"id": "cds_learn", "error": type(e).__name__})
+                self.counts["cds_learn_failed"] = 1
+                return
+            if status != 200 or not isinstance(payload, dict):
+                self.errors.append({"id": "cds_learn", "error": f"learn_run http {status}"})
+                self.counts["cds_learn_failed"] = 1
+                return
+            self.counts["cds_learn_runs"] = self.counts.get("cds_learn_runs", 0) + 1
+            for name, value in payload.items():
+                if isinstance(value, int) and not isinstance(value, bool):
+                    self.counts[f"cds_{name}"] = self.counts.get(f"cds_{name}", 0) + value
+            if (payload.get("trust") or {}).get("auto_stop"):
+                self.counts["cds_auto_stop"] = 1
+            if not payload.get("more"):
+                return
 
     def write(self, collection, ops: List[UpdateOne]):
         if ops and not self.dry_run:

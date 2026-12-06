@@ -47,6 +47,12 @@ class CDSZone2Service:
                               json={"file_id": file_id}, timeout=120)
         return self.read_response(resp)
 
+    def learn_run(self) -> Tuple[int, Dict[str, Any]]:
+        """One cdszone2 learn run (facts, creditor aliases, layouts, trust). It needs SQL, which only
+        cdszone2 has. The answer's `more` says a step filled its batch: call again."""
+        resp = self.http.post(f"{self.v2_url}/learn/run", headers=self.headers, timeout=300)
+        return self.read_response(resp)
+
     @staticmethod
     def normalize_v2_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         """status / title / category_uuid / ProfileId / LiabilityId plus confidence / route / decision_by /

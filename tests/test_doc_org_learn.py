@@ -44,8 +44,14 @@ class FakeCrm:
 
 
 class FakeCds:
-    def __init__(self, answers):
-        self.answers = answers
+    def __init__(self, answers=None, learn_answers=None):
+        self.answers = answers or {}
+        self.learn_answers = list(learn_answers or [(200, {"more": False})])
+        self.learn_calls = 0
+
+    def learn_run(self):
+        self.learn_calls += 1
+        return self.learn_answers[min(self.learn_calls, len(self.learn_answers)) - 1]
 
     def golden_guess(self, file_id):
         return 200, {"category_uuid": self.answers[file_id], "prompt_version": "cat-v2", "rule_version": 3}
@@ -500,3 +506,29 @@ def test_transferred_window_is_the_last_3_days_before_the_run(store):
     start_at, end_at = crm.windows[crm.columns.index((4, "transferredAt"))]
     assert before <= end_at <= after
     assert end_at - start_at == timedelta(days=3)
+
+
+# --- cdszone2 learn run -------------------------------------------------------
+
+def test_learn_calls_cdszone2_until_it_has_no_more_and_adds_its_counts(store, capsys):
+    cds = FakeCds(learn_answers=[(200, {"facts_added": 2, "more": True, "trust": {"auto_stop": False}}),
+                                 (200, {"facts_added": 1, "more": False})])
+    assert run(store, FakeCrm(), cds) == 0
+    event = last_event(capsys)
+    assert cds.learn_calls == 2 and event["counts"]["cds_facts_added"] == 3 and event["counts"]["cds_learn_runs"] == 2
+
+
+def test_learn_fails_the_job_on_a_cdszone2_failure_and_skips_it_in_a_dry_run(store, capsys):
+    cds = FakeCds(learn_answers=[(503, {"status": "error"})])
+    assert run(store, FakeCrm(), cds) == 1
+    event = last_event(capsys)
+    assert "cdszone2 learn run failed" in event["error"] and cds.learn_calls == 1
+    cds = FakeCds()
+    run(store, FakeCrm(), cds, "--dry-run")
+    assert cds.learn_calls == 0
+
+
+def test_learn_job_fails_while_automatic_saving_is_stopped(store, capsys):
+    cds = FakeCds(learn_answers=[(200, {"more": False, "trust": {"auto_stop": True}})])
+    assert run(store, FakeCrm(), cds) == 1
+    assert "automatic saving is stopped" in last_event(capsys)["error"]

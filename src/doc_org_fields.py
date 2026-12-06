@@ -2,12 +2,14 @@
 # Both repos must keep the same names and values. Change both files together and
 # bump SCHEMA_VERSION on any change to a document shape.
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SETTINGS_ID = "document_job"
 
 # Collection names (full name = prefix + name, prefix lives in constant.APP_SETTING)
 EMAILS, FILES, RULES, SYSTEM = "emails", "files", "rules", "system"
+# Written and read by cdszone2 only (its learn run): numbers and page layouts learned from staff.
+FACTS, LAYOUTS = "facts", "layouts"
 
 # File stages
 NEW = "new"
@@ -28,10 +30,11 @@ JUNK, NEEDED, UNSURE = "junk", "needed", "unsure"
 AUTO, AUTO_SAMPLE, REVIEW = "auto", "auto_sample", "review"
 SAVE_ROUTES = {AUTO, AUTO_SAMPLE}
 
-# Only three rule ids exist, in both repos (cdszone2: RULE_KEY_TYPES / RULE_TARGET_TYPES / RULE_KINDS):
+# Only four rule ids exist, in both repos (cdszone2: RULE_KEY_TYPES / RULE_TARGET_TYPES / RULE_KINDS):
 #   file_hash:<sha256>:kind              target junk (unknown while it is a counter-only candidate)
 #   sender_domain:<domain>:category      target category UUID, a hint in the prompt only
 #   sender_domain:<domain>:email_type    target one email type, sets the email type
+#   sender_name:<name key>:creditor      target a CRM creditor name (alias learned and used by cdszone2)
 # No file_hash -> category and no "needed" hash: two client files are almost never the same bytes.
 # No sender_email -> profile: cdszone2 looks the profile up live in SQL every time.
 
@@ -84,7 +87,15 @@ DEFAULT_SETTINGS = {
     "learn": {"rule_right_min": 3, "domain_share_min": 0.9, "rule_wrong_max": 1,
               "few_shot_k": 5,
               # SSICRM users whose transfers are machine work (transferredByName, lower case), not human truth
-              "machine_users": ["doc organizer"]},
+              "machine_users": ["doc organizer"],
+              # Learned from staff, used by cdszone2 (same defaults as cdszone2 DEFAULT_SETTINGS; see there).
+              "no_change_days": 7,
+              "facts_on": False, "aliases_on": False, "new_item_days": 7,
+              "trust_on": True, "trust_days": 90, "trust_min_files": 50, "trust_keep_rate": 0.97,
+              "trust_earn_on": False, "trust_earn_files": 200, "trust_earn_rate": 0.99,
+              "auto_stop_on": True, "auto_stop_files": 200, "auto_stop_min_files": 50},
+    "layouts": {"on": False, "min_files": 10, "min_strong": 3, "shadow_min": 20, "keep_rate": 0.97,
+                "model_rate": 0.05},
 }
 
 
