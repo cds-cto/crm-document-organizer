@@ -114,6 +114,7 @@ class BadFile(StepError):
 BAD_FILE_HTTP = {413, 422}
 BAD_FILE_NOTES = {
     "pdf_password_protected": "Doc Organizer: this PDF has a password, so the AI cannot read it.",
+    "file_not_readable": "Doc Organizer: this file is damaged and cannot be opened.",
     413: "Doc Organizer: this file is too big for the AI to read.",
 }
 BAD_FILE_NOTE = "Doc Organizer: the AI cannot read this file type."
