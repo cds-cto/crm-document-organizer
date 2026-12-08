@@ -2,7 +2,7 @@
 # Both repos must keep the same names and values. Change both files together and
 # bump SCHEMA_VERSION on any change to a document shape.
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SETTINGS_ID = "document_job"
 
@@ -30,11 +30,14 @@ JUNK, NEEDED, UNSURE = "junk", "needed", "unsure"
 AUTO, AUTO_SAMPLE, REVIEW = "auto", "auto_sample", "review"
 SAVE_ROUTES = {AUTO, AUTO_SAMPLE}
 
-# Only four rule ids exist, in both repos (cdszone2: RULE_KEY_TYPES / RULE_TARGET_TYPES / RULE_KINDS):
+# Rule ids, in both repos (cdszone2: RULE_KEY_TYPES / RULE_TARGET_TYPES / RULE_KINDS):
 #   file_hash:<sha256>:kind              target junk (unknown while it is a counter-only candidate)
 #   sender_domain:<domain>:category      target category UUID, a hint in the prompt only
 #   sender_domain:<domain>:email_type    target one email type, sets the email type
 #   sender_name:<name key>:creditor      target a CRM creditor name (alias learned and used by cdszone2)
+# Learned by crm-unmapped-emails only, marked type "email"; this service never reads or changes them:
+#   customer_code:<code>:profile         a subject code (cndp-<n>, ext-<n>) -> target profile id
+#   text_match:<found_by/facts>:trust    cdszone2 /email/find-profile answers of this kind are trusted
 # No file_hash -> category and no "needed" hash: two client files are almost never the same bytes.
 # No sender_email -> profile: cdszone2 looks the profile up live in SQL every time.
 
