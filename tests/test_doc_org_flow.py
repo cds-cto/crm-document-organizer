@@ -132,8 +132,10 @@ class FakeCds:
                              "route": self.route.upper(), "decision_by": "ai", "no_match_reason": self.no_match_reason}
 
 
-def make_flow(store, files, route="auto", mode="live", junk_retain_on=False, workers=2):
+def make_flow(store, files, route="auto", mode="live", junk_retain_on=False, workers=2, merged=True):
     store.get_settings()
+    if merged:
+        store.emails.update_one({"_id": "m1"}, {"$set": {"merged_or_split": True}}, upsert=True)
     store.system.update_one({"_id": "document_job"}, {"$set": {"mode": mode, "junk_retain_on": junk_retain_on,
                                                            "workers": workers}})
     crm, cds = FakeCrm(files), FakeCds(route)
@@ -1029,3 +1031,51 @@ def test_review_tag_names_the_missing_liability():
     assert tag == "[REVIEW] liability missing: Midland Credit, account ending 1234."
     status, tag, _ = pick_crm_status({"route": "auto"}, "p1", None, "debt-category", None, "name", False)
     assert tag == "[REVIEW] no liability found."
+
+
+@pytest.mark.parametrize("route", ["auto", "auto_sample"])
+def test_profile_taken_only_from_the_mail_sender_is_never_transferred(route):
+    """The file names no client the AI could find; its profile is only the sender's (a client can send
+    another person's paper): staff check it instead of a transfer with no review."""
+    from services.crm_organizer_scheduler import pick_crm_status
+    status, tag, transfer = pick_crm_status({"route": route}, "p1", None, BANK, None, "email_profile", True)
+    assert (status, transfer) == (3, False)
+    assert tag == "[REVIEW] profile from the mail sender only, check the file."
+
+
+def test_sure_profile_only_answer_is_still_transferred():
+    from services.crm_organizer_scheduler import pick_crm_status
+    assert pick_crm_status({"route": "auto"}, "p1", None, BANK, None, "name", True) == (2, None, True)
+
+
+# ------------------ email files wait for crm-unmapped-emails ------------------
+@pytest.mark.parametrize("email_doc", [None, {"_id": "m1"}, {"_id": "m1", "merged_or_split": False}])
+def test_email_file_waits_until_the_email_is_merged(store, files, capsys, email_doc):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, merged=False)
+    if email_doc:
+        store.emails.insert_one(email_doc)
+    summary = flow.run_once()
+    assert cds.file_calls == [] and crm.calls == []
+    offer = store.files.find_one({"_id": "offer"})
+    assert offer["stage"] == "new" and not offer.get("attempts")
+    assert summary["counts"]["skipped_email_not_merged"] == 1
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if "email_not_merged" in x]
+    assert lines == [{"event": "file_skipped", "reason": "email_not_merged", "file_id": "offer", "mail_id": "m1"}]
+
+
+def test_email_file_is_read_once_the_email_is_merged(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, merged=False)
+    flow.run_once()
+    store.emails.insert_one({"_id": "m1", "merged_or_split": True})
+    flow.run_once()
+    assert cds.file_calls == ["offer"]
+    assert store.files.find_one({"_id": "offer"})["stage"] == "saved"
+
+
+def test_file_not_from_an_email_needs_no_mark(store, files):
+    flow, crm, cds = make_flow(store, {"offer": files["offer"]}, merged=False)
+    rows = crm.search_unmapped_documents
+    crm.search_unmapped_documents = lambda start=0, length=PAGE_SIZE: [
+        {**r, "originDocumentReferenceType": 0, "originDocumentReferenceId": None} for r in rows(start, length)]
+    flow.run_once()
+    assert cds.file_calls == ["offer"]

@@ -31,6 +31,8 @@ def short_error(error: Exception) -> str:
 
 OTHER_CLIENT = "AI suggests another client"
 OTHER_LIABILITY = "AI suggests another liability"
+# cdszone2 match_by when the profile came only from the sender of the file's mail
+SENDER_ONLY_MATCH = "email_profile"
 NO_MATCH_NOTES = {
     "no_client_name": "no client name on the document",
     "addressed_to_company": "addressed to the company",
@@ -87,6 +89,10 @@ def pick_crm_status(result: dict, profile_id: Optional[str], liability_id: Optio
     if clean_id(category) not in NO_LIABILITY_CATEGORIES:
         missing = result.get("missing_liability")
         return UNKNOWN, f"[REVIEW] liability missing: {missing}." if missing else "[REVIEW] no liability found.", False
+    if match_by == SENDER_ONLY_MATCH:
+        # cdszone2 found no client in the file and used the mail sender's profile. A client can send
+        # another person's paper, so a person checks it instead of a transfer with no review.
+        return UNKNOWN, "[REVIEW] profile from the mail sender only, check the file.", False
     if can_transfer:
         return PROCESSED, sample_tag, True
     return UNKNOWN, "[REVIEW] profile only, transfer by hand.", False
@@ -254,11 +260,20 @@ class DocOrgFlow:
     # ------------------ Pass 2: workers ------------------
     def run_workers(self, settings: dict, crm, deadline: datetime, counts: RunCounts):
         """Reads the to-do list once and splits it between the workers in code (no lock in Mongo),
-        so each file is handled at most once per run."""
+        so each file is handled at most once per run. A file that came from an email waits until
+        crm-unmapped-emails is done with that email (`merged_or_split: true`), so a part it merges or a junk file it
+        retains is never read here."""
         workers = max(1, int(settings.get("workers") or 1))
         fresh_since = now_utc() - timedelta(minutes=self.fresh_minutes)
         todo: "queue.Queue[dict]" = queue.Queue()
-        for file_doc in self.store.find_files_to_do(fresh_since):
+        files = self.store.find_files_to_do(fresh_since)
+        merged = self.store.find_merged_mails([f.get("mail_id") for f in files])
+        for file_doc in files:
+            if file_doc.get("mail_id") and file_doc["mail_id"] not in merged:
+                counts.add("skipped_email_not_merged")
+                print(json.dumps({"event": "file_skipped", "reason": "email_not_merged", "file_id": file_doc["_id"],
+                                  "mail_id": file_doc["mail_id"]}))
+                continue
             todo.put(file_doc)
         if todo.empty():
             return

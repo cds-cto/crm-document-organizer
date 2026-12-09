@@ -94,3 +94,19 @@ def test_count_open_files_ignores_finished_and_out_of_tries(store):
     store.files.insert_many([{"_id": "new", "stage": "new", "attempts": 0}, {"_id": "done", "stage": "saved", "attempts": 1},
                              {"_id": "dead", "stage": "failed", "attempts": 5}, {"_id": "retry", "stage": "failed", "attempts": 2}])
     assert store.count_open_files(["NEW", "done", "dead", "retry", "unknown", None]) == 2
+
+
+def test_store_uses_the_qa_suffix():
+    import mongomock
+    from services.doc_org_store import DocOrgStore
+
+    store = DocOrgStore(mongomock.MongoClient()["cts"], suffix="_test")
+    assert store.files.name == "crm-doc-organizer-files_test"
+    assert store.rules.name == "crm-doc-organizer-rules_test"
+    assert store.system.name == "crm-doc-organizer-system_test"
+
+
+def test_find_merged_mails_reads_only_merged_true(store):
+    store.emails.insert_many([{"_id": "m1", "merged_or_split": True}, {"_id": "m2", "merged_or_split": False}, {"_id": "m3"}])
+    assert store.find_merged_mails(["M1", "m2", "m3", "m4", None]) == {"m1"}
+    assert store.find_merged_mails([None]) == set()

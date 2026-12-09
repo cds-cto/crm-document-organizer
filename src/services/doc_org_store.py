@@ -8,7 +8,7 @@ from pymongo.errors import DuplicateKeyError
 
 from constant import APP_SETTING
 from doc_org_fields import (
-    ACTIVE_STAGES, BY_HUMAN, BY_LEARNER, CANDIDATE, CHECKED, DEFAULT_SETTINGS, DISABLED, FAILED,
+    ACTIVE_STAGES, BY_HUMAN, BY_LEARNER, CANDIDATE, CHECKED, DEFAULT_SETTINGS, DISABLED, EMAILS, FAILED,
     FILES, JUNK_REMOVED, MAX_EXAMPLE_IDS, NEEDS_REVIEW, NEW, RULES,
     SAVED, SCHEMA_VERSION, SETTINGS_ID, SYSTEM, clean_id, make_rule_id,
 )
@@ -40,13 +40,14 @@ def get_write_key(shadow: bool) -> str:
 
 
 class DocOrgStore:
-    """Organizer-side reads and writes on the files, rules and system collections."""
+    """Organizer-side reads and writes on the files, rules and system collections; reads only on emails."""
 
-    def __init__(self, db, prefix: str = APP_SETTING.DOC_ORG_PREFIX, client=None):
+    def __init__(self, db, prefix: str = APP_SETTING.DOC_ORG_PREFIX, client=None, suffix: str = APP_SETTING.DOC_ORG_SUFFIX):
         self.client = client
-        self.files = db[f"{prefix}{FILES}"]
-        self.rules = db[f"{prefix}{RULES}"]
-        self.system = db[f"{prefix}{SYSTEM}"]
+        self.files = db[f"{prefix}{FILES}{suffix}"]
+        self.emails = db[f"{prefix}{EMAILS}{suffix}"]
+        self.rules = db[f"{prefix}{RULES}{suffix}"]
+        self.system = db[f"{prefix}{SYSTEM}{suffix}"]
 
     @classmethod
     def from_uri(cls, mongo_uri: str) -> "DocOrgStore":
@@ -146,6 +147,13 @@ class DocOrgStore:
              "attempts": {"$lt": MAX_ATTEMPTS},
              "crm.synced_at": {"$gte": fresh_since}},
             sort=[("stage", 1), ("created_at", 1)]))
+
+    def find_merged_mails(self, mail_ids: List[Optional[str]]) -> set:
+        """Mails whose files crm-unmapped-emails is done with (`merged_or_split: true`): junk check, grouping, merge and split."""
+        ids = [i for i in {clean_id(m) for m in mail_ids} if i]
+        if not ids:
+            return set()
+        return {r["_id"] for r in self.emails.find({"_id": {"$in": ids}, "merged_or_split": True}, {"_id": 1})}
 
     def add_attempt(self, file_id: str):
         self.files.update_one({"_id": file_id}, {"$inc": {"attempts": 1}, "$set": {"updated_at": now_utc()}})

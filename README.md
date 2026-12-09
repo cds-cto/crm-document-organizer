@@ -21,7 +21,10 @@ The organizer handles unmapped **documents** only. Unmapped emails (UnMappedMail
 check, `/email/classify`) moved out to a separate project; see
 [docs/unmapped-email-handoff.md](docs/unmapped-email-handoff.md). A document that came from an
 email still sends its `mail_id` to `/file/classify`, and cdszone2 gets the sender's profile from
-SQL (`UnMappedEmails.SentFrom` -> active `Profiles` by email contact).
+SQL (`UnMappedEmails.SentFrom` -> active `Profiles` by email contact). Such a file waits until
+crm-unmapped-emails is done with its email (junk check, grouping, merge): the organizer reads it only
+while the email's record in `crm-doc-organizer-emails` has `merged_or_split: true`; until then the run logs
+`file_skipped` with `reason: email_not_merged` and does not count a try.
 
 ## Doc organizer flow
 
