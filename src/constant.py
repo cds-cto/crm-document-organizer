@@ -32,3 +32,6 @@ class APP_SETTING:
     CDS_V2_URL = get_url("CDS_V2_URL", "https://api.cdszone2.com/api/organizer/v2")
     MONGO_DB = "cts-database"
     DOC_ORG_PREFIX = "crm-doc-organizer-"  # same as cdszone2 [DOC_ORG] collection_prefix
+    # Real runs always use the real collections. Only scripts/qa/qa-run-organizer.py sets "_test" (in memory),
+    # so no env value can point a real run at the QA collections.
+    DOC_ORG_SUFFIX = ""
